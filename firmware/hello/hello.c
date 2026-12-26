@@ -1074,12 +1074,16 @@ static uint16_t rf_read_reg(uint8_t addr)
     return v;
 }
 
+/* Detected RF chip: 0x4819 = FD6818 (NRF, BK4819-compatible),
+ * 0x4829 = FD6818B (NRFB, BK4829-compatible). Set at boot before rf_init. */
+static uint16_t rf_chip_id = 0;
+
 static void rf_init(uint16_t id)
 {
     static const struct {
         uint8_t r;
         uint16_t v;
-    } seq[] = {
+    } seq_nrf[] = {
         {0x00, 0x8000}, {0x00, 0x0000}, {0x37, 0x1D0F},
         {0x13, 0x03BE}, {0x12, 0x037B}, {0x11, 0x027B}, {0x10, 0x007A},
         {0x14, 0x0019}, {0x49, 0x2A38}, {0x7B, 0x8420}, {0x19, 0x1041},
@@ -1089,12 +1093,50 @@ static void rf_init(uint16_t id)
         {0x1F, 0x5454}, {0x3E, 0xA037}, {0x77, 0x88EF}, {0x4F, 0x3732},
         {0x26, 0x13A0},
     };
-    for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+    /* FD6818B (NRFB): extracted from the stock vendor V0.53 NRFB image
+     * (init fn at 0x0800E774). Distinct from the NRF table: BK4829-style
+     * AGC, power-up 0x9D1F, 0x1C/0x1D written (RX measurement chain),
+     * 0x4D/0x4E squelch RSSI thresholds, DTMF coefficient table. */
+    static const struct {
+        uint8_t r;
+        uint16_t v;
+    } seq_nrfb[] = {
+        {0x00, 0x8000}, {0x00, 0x0000}, {0x37, 0x9D1F},
+        {0x10, 0x0318}, {0x11, 0x033A}, {0x12, 0x03DB}, {0x13, 0x03DE},
+        {0x14, 0x0210}, {0x49, 0x2A32}, {0x7B, 0x73DC},
+        {0x17, 0x7829}, {0x1C, 0x0422}, {0x1D, 0x2AAB}, {0x1E, 0x4C58},
+        {0x1F, 0x1657}, {0x3E, 0x94C6}, {0x73, 0x6681}, {0x77, 0x88EF},
+        {0x28, 0x0B40}, {0x29, 0xAA00}, {0x2A, 0x6600}, {0x2C, 0x0022},
+        {0x2F, 0x9890}, {0x53, 0x2028}, {0x7E, 0x303E}, {0x19, 0x1041},
+        {0x3A, 0x9A7C}, {0x46, 0x6050}, {0x4D, 0xA015}, {0x4E, 0x5C10},
+        {0x4F, 0x2A28}, {0x4C, 0xE520}, {0x25, 0x6DBA},
+        {0x7D, 0xE912}, {0x48, 0xB3FF},
+        /* DTMF Goertzel coefficient table (reg 0x09) */
+        {0x09, 0x006F}, {0x09, 0x106B}, {0x09, 0x2067}, {0x09, 0x3062},
+        {0x09, 0x4050}, {0x09, 0x5047}, {0x09, 0x603A}, {0x09, 0x702C},
+        {0x09, 0x8041}, {0x09, 0x9037}, {0x09, 0xA025}, {0x09, 0xB017},
+        {0x09, 0xC0E4}, {0x09, 0xD0CB}, {0x09, 0xE0B5}, {0x09, 0xF09F},
+        {0x74, 0xFEF0}, {0x44, 0x8D8F}, {0x45, 0x3359},
+    };
+    const struct {
+        uint8_t r;
+        uint16_t v;
+    } *seq;
+    unsigned n;
+    if (id == 0x4829) {
+        seq = seq_nrfb;
+        n = sizeof(seq_nrfb) / sizeof(seq_nrfb[0]);
+    } else {
+        seq = seq_nrf;
+        n = sizeof(seq_nrf) / sizeof(seq_nrf[0]);
+    }
+    for (unsigned i = 0; i < n; i++) {
         rf_write_reg(seq[i].r, seq[i].v);
     }
     if (id == 0x4819 || id == 0x4829) {
         uint16_t v = rf_read_reg(0x40);
-        rf_write_reg(0x40, (v & 0xF000) | 0x04E0);
+        /* deviation low nibble: NRF 0x4E0, NRFB 0x50A (vendor) */
+        rf_write_reg(0x40, (v & 0xF000) | (id == 0x4829 ? 0x050A : 0x04E0));
         v = rf_read_reg(0x31);
         rf_write_reg(0x31, v & ~0x0002);
     }
@@ -1221,10 +1263,16 @@ static void rf_rx(uint32_t hz)
         rf_gpio(0x8, 0);
         rf_gpio(0x4, 0);
     }
-    rf_write_reg(0x37, 0x1F0F);
+    /* Power: NRF 0x1F0F; NRFB 0x9F1F (vendor runtime RX value, bit 9).
+     * 0x1A (crystal word) and 0x40 (deviation) are NRF-era writes that the
+     * NRFB vendor firmware never makes — skipping them keeps the chip on its
+     * factory defaults there. */
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9F1F : 0x1F0F);
     rf_write_reg(0x30, 0x0000);
-    rf_write_reg(0x1A, 0x1F80);        /* band word, >=74 MHz */
-    rf_write_reg(0x40, 0x3AF0);
+    if (rf_chip_id != 0x4829) {
+        rf_write_reg(0x1A, 0x1F80);    /* band word, >=74 MHz (NRF only) */
+        rf_write_reg(0x40, 0x3AF0);    /* FM deviation (NRF only) */
+    }
     rf_set_freq(hz);
     rf_write_reg(0x43, 0x3028);
     rf_write_reg(0x30, 0xBFF1);
@@ -1615,7 +1663,8 @@ static void rf_tx(uint32_t hz)
 {
     rf_write_reg(0x47, tx_afout);
     rf_write_reg(0x48, tx_48);
-    rf_write_reg(0x37, 0x1D0F);
+    /* Power: NRF 0x1D0F; NRFB 0x9D1F (vendor TX/runtime power-up value) */
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
     rf_write_reg(0x30, 0x0000);
     rf_write_reg(0x1A, 0x1F80);
     rf_set_freq(hz);
@@ -1666,7 +1715,7 @@ static void rf_tx(uint32_t hz)
 static void rf_tx_tone(uint32_t hz)
 {
     rf_write_reg(0x47, 0x6040);        /* AF out muted */
-    rf_write_reg(0x37, 0x1D0F);
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
     rf_write_reg(0x30, 0x0000);
     rf_write_reg(0x1A, 0x1F80);
     rf_set_freq(hz);
@@ -2263,6 +2312,7 @@ void main(void)
         delay_ms(10);
         rf_id = rf_read_reg(0x00);
     }
+    rf_chip_id = rf_id;
     rf_init(rf_id);
     rf_rx(vfo_hz);
     delay_ms(30);
@@ -2853,6 +2903,7 @@ void main_mic(void)
         delay_ms(10);
         id = rf_read_reg(0x00);
     }
+    rf_chip_id = id;
     rf_init(id);
     rf_rx(145100000u);
     GPIO_BSRR(GPIOC) = (1u << 14);     /* speaker amp on */

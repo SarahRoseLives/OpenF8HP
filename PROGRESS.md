@@ -76,6 +76,44 @@ Working copy: this directory (clone of upstream main @ 3362d73, checked out
   tools/flash_kdhx.py does dry-run by default, --write --yes to flash.
   Recovery = reflash via KDH; backup covers codeplug restore.
 
+### Slice notes: NRFB RF init fix (RSSI=0 root cause) — in progress
+Root cause: hello.c rf_init writes NRF/BK4819 values; FD6818B is
+BK4829-compatible and needs different ones (sweep showed 0x1C=0000,
+0x63/0x65/0x67 stuck at reset while AGC live).
+Ground truth: stock NRFB V0.53 image at desktop1
+`/mnt/gamez/Radio/F8 Custom 1.1 (NRFB)/2-STOCK-RECOVERY-NRFB-V0.53.kdhx`
+(tools/kdhx.py decode; app linked @0x08001000, vectors at file offset 0).
+Vendor RF init fn @0x0800E774; write helper 0x800FF30(addr,val);
+read helper 0x800FAB8(addr|0x80) — read protocol identical to hello's.
+
+NRFB init sequence (vendor order):
+ 00=8000, 00=0000, 37=9D1F, 10=0318, 11=033A, 12=03DB, 13=03DE, 14=0210,
+ 49=2A32, 7B=73DC, 17=7829, 1C=0422, 1D=2AAB, 1E=4C58, 1F=1657, 3E=94C6,
+ 73=6681, 77=88EF, 28=0B40, 29=AA00, 2A=6600, 2C=0022, 2F=9890, 53=2028,
+ 7E=303E, 19=1041, 3A=9A7C, 46=6050, 4D=A015, 4E=5C10, 4F=2A28, 4C=E520,
+ 25=6DBA, 40=(rd&F000)|050A, 7D=E912, 48=B3FF, 09=DTMF[16 values],
+ 74=FEF0, 44=8D8F, 45=3359 (separate fn, tail-called).
+Power reg 0x37: 9D1F=power-up/init, 9F1F=runtime RX (bit9 set), 1D00=sleep.
+0x1A (crystal word): vendor NEVER writes it; hello rf_rx writes 1F80 (NRF)
+— must skip on NRFB (wrong crystal word could unlock PLL).
+0x40: vendor init does RMW only; rf_rx must NOT overwrite on NRFB.
+STATE 0x30: BFF1=RX, C1FE=TX — same on BK4829 (Kestrel UV-5RM-Kestrel
+fd6818b.rs confirms; its AGC/0x7B/0x19/0x2A/0x3E/0x77 match vendor).
+Kestrel diffs where vendor wins: 13=03DE, 1C=0422 (not 07C0),
+1D=2AAB (8.46kHz IF; E555=4.23kHz narrow), 2C=0022, 4F=2A28, 1F=1657.
+RSSI read: vendor fn @0x800EA9C = read 0x67, mask bits[8:0], no shift.
+hello (reg&0x1FF)>>1 = 1dB display scale — keep.
+hello.c planned edits:
+ 1. `static uint16_t rf_chip_id = 0;` before rf_init; set in main (~2261)
+    and mic-tx mode (~2851) where the ID is read.
+ 2. rf_init(id): existing table → NRF (0x4819); new vendor table → NRFB
+    (0x4829); 0x40 RMW |04E0 NRF / |050A NRFB; keep 0x31 clear-bit1 both.
+ 3. rf_rx: 0x37 = 1F0F NRF / 9F1F NRFB; skip 0x1A and skip 0x40 write NRFB.
+ 4. rf_tx + rf_tx_tone: 0x37 = 1D0F NRF / 9D1F NRFB.
+Verify: desktop1 `make -C firmware/hello`; flash_live.py; `g` sweep must show
+1C=0422 and RSSI baseline ~31-33 (was 0). TX on NRFB still unverified
+(cal table is NRF-era) — separate later slice.
+
 ## Decisions pending (asked user 2026-12-26)
 - (resolved) Flash via desktop1; milestone 1 = GPS + satellite; fork on GitHub.
 - Next: NRFB bring-up flash of hello image (needs user to enter bootloader).
