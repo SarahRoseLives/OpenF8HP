@@ -114,6 +114,20 @@ Verify: desktop1 `make -C firmware/hello`; flash_live.py; `g` sweep must show
 1C=0422 and RSSI baseline ~31-33 (was 0). TX on NRFB still unverified
 (cal table is NRF-era) — separate later slice.
 
+### NRFB RF init: VERIFIED on hardware (commit 7af3d19, flashed via KDH)
+- Gotcha: radio had auto-powered-off; after user powered it on it booted into
+  the **KDH bootloader** (silent to text protocols, answers binary KDH
+  packets). flash_live.py can't reach it; used `flash_kdhx.py --write --yes
+  --read` instead (64/64 chunks, finalize OK, app banner appeared).
+  Lesson: no UART response = radio off OR in KDH boot mode; probe with
+  `kdh_bootloader.py handshake` before assuming cable problems.
+- Sweep after flash: 0x1C=0x0422 ✓, 0x1D=0x2AAB ✓, 0x37=0x9F1F ✓,
+  0x40=0x350A ✓ (RMW), all vendor seq regs present. **0x63 and 0x67 now
+  change between reads** (were stuck at reset) = RX measurement chain live.
+  RSSI ~26-29 at noise floor (was stuck 0).
+- Remaining verification: RSSI response to a real signal (needs a 2nd radio
+  or scanner on 145.0625), squelch open/close, RX audio, then NRFB TX.
+
 ## Decisions pending (asked user 2026-12-26)
 - (resolved) Flash via desktop1; milestone 1 = GPS + satellite; fork on GitHub.
 - Next: NRFB bring-up flash of hello image (needs user to enter bootloader).
