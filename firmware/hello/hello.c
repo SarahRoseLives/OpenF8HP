@@ -1723,6 +1723,22 @@ static void rf_dump(void)
     }
 }
 
+/* Sweep every RF register; used to locate RSSI on variant chips (e.g.
+ * FD6818B returns 0 at 0x67 where FD6818 does). Reads are side-effect free. */
+static void rf_sweep(void)
+{
+    uart_puts("sweep begin\r\n");
+    for (uint16_t r = 0; r < 0x100; r++) {
+        uart_puts("g");
+        uart_hex((uint8_t)(r >> 4));
+        uart_hex((uint8_t)(r & 0xF));
+        uart_puts("=");
+        uart_hex16(rf_read_reg(r));
+        uart_puts("\r\n");
+    }
+    uart_puts("sweep end\r\n");
+}
+
 static void band_sweep(void)
 {
     for (uint8_t b = 0; b < 16; b++) {
@@ -2268,7 +2284,7 @@ void main(void)
     uart_puts("RF id=0x");
     uart_hex16(rf_id);
     uart_puts("\r\n");
-    uart_puts("COMMAND UI; V00 mic; cmds: d/b/r/s/v/K/x\r\n");
+    uart_puts("COMMAND UI; V00 mic; cmds: d/g/b/r/s/v/K/x\r\n");
     print_vfo();
 
     __asm volatile("cpsie i" ::: "memory");
@@ -2286,6 +2302,8 @@ void main(void)
         } else if (uart_getc(&c)) {
             if (c == 'd') {
                 rf_dump();
+            } else if (c == 'g') {
+                rf_sweep();
             } else if (c == 'b') {
                 band_sweep();
             } else if (c == 'r') {
