@@ -70,3 +70,16 @@ Host: trim/vox, scanner, zone, dtmf, chanlist, beep, battery all pass.
 Bench (not done): Menu→TRIM ±50ppm retunes; Menu→SK1 KEY cycles
 PA/BEEP/SCAN; Menu→BEEP OFF silences key beeps; Menu→VOX ON keys TX
 from PA0 tap (needs mic-audio-in-TX verification).
+
+## Milestone: RX_EXT + FM_TX_TONES (2026-12-29)
+
+Changed: `firmware/hello/rxext.h` (30-999.999 MHz when ON, else 100+),
+`firmware/hello/fmtx.h` (1750 Hz burst word 18067, roger beep),
+`hello.c` (menu items 11/12 RX EXT / FM TX TONES, settings v3,
+`vfo_set` range gate, 1750 Hz tone chip burst in `rf_tx`, roger beep
+on PTT release), `tests/rxext_fmtx_test.c`.
+Build: OK, 11 warnings. Size: `.text 45864, .data 26, .bss 15615`.
+Host: all 9 tests pass. Bench (not done): RX EXT ON tunes 30 MHz;
+PTT keys 1750 Hz burst + roger beep on release.
+DCS: **unsupported** — no DCS register evidence (CTCSS via `0x07`/`0x51`
+tone words only); SUBTONE = CTCSS only.
