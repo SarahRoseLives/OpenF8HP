@@ -16,6 +16,8 @@
 #include "scanner.h"
 #include "zone_data.h"
 #include "dtmf.h"
+#include "chanlist.h"
+#include "chan_data.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -124,6 +126,9 @@ static uint8_t menu_screen;
 static uint8_t menu_index;
 static uint8_t menu_latch;
 static uint8_t menu_lock;
+static uint8_t chanlist_active;
+static ChanListState chanlist_state;
+static uint32_t chanlist_saved_hz;
 static uint8_t sq_level = 3;
 static ScanState scan_state;
 static uint16_t scan_draw_pos = 0xFFFF;
@@ -1707,6 +1712,72 @@ static void scan_key(uint8_t key)
     }
 }
 
+/* ---- Channel list UI (* opens; Up/Down preview, # selects, Exit cancels) ---- */
+static void chanlist_draw(void)
+{
+    const ChanEntry *c = chanlist_current(&chanlist_state);
+    if (!c) return;
+    char f[9];
+    format_hz(f, c->hz);
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_text1(42, 4, "CH LIST", COL_BLUE, COL_BG);
+    char posbuf[16] = "CH ";
+    /* show codeplug index, then name, then frequency */
+    char ib[4];
+    uint32_t v = c->idx;
+    for (int i = 3; i >= 0; i--) { ib[i] = (char)('0' + (v % 10u)); v /= 10u; }
+    ib[3] = 0;
+    /* trim leading zeros from ib */
+    int k = 0;
+    while (k < 3 && ib[k] == '0') k++;
+    posbuf[3] = 0;
+    for (int i = 0; i < 4 - k; i++) posbuf[3 + i] = ib[k + i];
+    posbuf[3 + (4 - k)] = 0;
+    lcd_text1(6, 16, posbuf, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 40, f, COL_WHITE, COL_BG);
+    lcd_text1(6, 105, "UP/DN BROWSE #=SELECT EXIT=CANCEL", COL_GRAY, COL_BG);
+}
+
+static void chanlist_preview(void)
+{
+    const ChanEntry *c = chanlist_current(&chanlist_state);
+    if (!c) return;
+    vfo_hz = c->hz;
+    rf_rx(vfo_hz);
+    chanlist_draw();
+    print_vfo();
+}
+
+static void chanlist_key(uint8_t key, bool tx)
+{
+    if (key == 0x12) {           /* Up: next */
+        if (chanlist_move(&chanlist_state, 1)) chanlist_preview();
+    } else if (key == 0x13) {    /* Down: previous */
+        if (chanlist_move(&chanlist_state, -1)) chanlist_preview();
+    } else if (key == 0x0F || key == 0x11) {   /* # / Menu: select */
+        const ChanEntry *c = chanlist_current(&chanlist_state);
+        chanlist_active = 0;
+        if (c) vfo_set(c->hz, tx);
+    } else if (key == 0x14) {    /* Exit: cancel, restore */
+        chanlist_active = 0;
+        if (vfo_hz != chanlist_saved_hz) vfo_set(chanlist_saved_hz, tx);
+        else draw_command(false, rf_rssi());
+    }
+}
+
+static void chanlist_open_ui(bool tx)
+{
+    (void)tx;
+    if (!chanlist_open(&chanlist_state, chan_entries, CHAN_COUNT, vfo_hz)) {
+        uart_puts("chanlist: empty\r\n");
+        return;
+    }
+    chanlist_saved_hz = vfo_hz;
+    chanlist_active = 1;
+    chanlist_preview();
+}
+
 static void handle_key(uint8_t key, bool tx)
 {
     if (key == 0xFF) {
@@ -1723,6 +1794,10 @@ static void handle_key(uint8_t key, bool tx)
     }
     if (scan_state.active) {
         scan_key(key);
+        return;
+    }
+    if (chanlist_active) {
+        chanlist_key(key, tx);
         return;
     }
 
@@ -1797,6 +1872,8 @@ static void handle_key(uint8_t key, bool tx)
         lcd_fill_rect(6, 16, 120, 9, COL_BG);
         lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
         lcd_text1(42, 16, "#=SEND EXIT=CANCEL", COL_GRAY, COL_BG);
+    } else if (key == 0x0D) {           /* *: channel list */
+        chanlist_open_ui(tx);
     } else if (key == 0x01) {           /* SK1 cycles PA level */
         pa_level = (uint8_t)((pa_level + 1) % 3);
         tx_pa = pa_targets[pa_level];
