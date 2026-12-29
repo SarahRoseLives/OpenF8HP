@@ -129,6 +129,7 @@ static uint8_t menu_lock;
 static uint8_t chanlist_active;
 static ChanListState chanlist_state;
 static uint32_t chanlist_saved_hz;
+static uint8_t chanlist_repeat;
 static uint8_t sq_level = 3;
 static ScanState scan_state;
 static uint16_t scan_draw_pos = 0xFFFF;
@@ -1719,7 +1720,10 @@ static void chanlist_draw(void)
     if (!c) return;
     char f[9];
     format_hz(f, c->hz);
-    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_fill_rect(6, 4, 148, 9, COL_BG);
+    lcd_fill_rect(6, 16, 148, 9, COL_BG);
+    lcd_fill_rect(6, 28, 148, 9, COL_BG);
+    lcd_fill_rect(6, 40, 148, 9, COL_BG);
     lcd_text1(42, 4, "CH LIST", COL_BLUE, COL_BG);
     char posbuf[16] = "CH ";
     /* show codeplug index, then name, then frequency */
@@ -1744,9 +1748,8 @@ static void chanlist_preview(void)
     const ChanEntry *c = chanlist_current(&chanlist_state);
     if (!c) return;
     vfo_hz = c->hz;
-    rf_rx(vfo_hz);
+    rf_rx_fast(vfo_hz);          /* fast bus, front-end only on band change */
     chanlist_draw();
-    print_vfo();
 }
 
 static void chanlist_key(uint8_t key, bool tx)
@@ -1775,6 +1778,7 @@ static void chanlist_open_ui(bool tx)
     }
     chanlist_saved_hz = vfo_hz;
     chanlist_active = 1;
+    scan_band = 0xFF;            /* force front-end switch on first preview */
     chanlist_preview();
 }
 
@@ -2697,6 +2701,11 @@ void main(void)
         uint8_t key = scan_once();
         if (key != last_key) {
             last_key = key;
+            chanlist_repeat = 0;
+            handle_key(key, ptt_stable);
+        } else if (chanlist_active && (key == 0x12 || key == 0x13) &&
+                   ++chanlist_repeat >= 4) {
+            chanlist_repeat = 0;   /* hold Up/Down: repeat every ~4 loops */
             handle_key(key, ptt_stable);
         }
 
