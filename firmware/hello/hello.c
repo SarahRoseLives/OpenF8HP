@@ -1646,7 +1646,7 @@ static void scan_start_ui(bool tx)
 
 static void scan_key(uint8_t key)
 {
-    if (key == 0x14 || key == 0x10) {          /* Exit / Band: stop, restore */
+    if (key == 0x14 || key == 0x10 || key == 0x08) { /* Exit/Band/V/M: stop */
         scan_stop_ui();
     } else if (key == 0x01) {                  /* SK1: temp skip current */
         if (scan_skip(&scan_state)) scan_tune_pos();
@@ -1735,7 +1735,7 @@ static void handle_key(uint8_t key, bool tx)
         }
     } else if (key == 0x11) {           /* Menu */
         menu_open(tx);
-    } else if (key == 0x10) {           /* Band: start scan (single zone) */
+    } else if (key == 0x08 || key == 0x10) {  /* V/M (Band if fitted): scan */
         scan_start_ui(tx);
     }
 }
