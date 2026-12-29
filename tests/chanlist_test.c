@@ -27,6 +27,14 @@ int main(void) {
     if (!chanlist_move(&s, -1) || s.pos != CHAN_COUNT - 1) { printf("FAIL: wrap prev\n"); fails++; }
     if (!chanlist_move(&s, 1) || s.pos != 0) { printf("FAIL: wrap next\n"); fails++; }
     if (chanlist_open(&s, chan_entries, 0, 0u)) { printf("FAIL: empty open must fail\n"); fails++; }
+    if (!chanlist_open(&s, chan_entries, CHAN_COUNT, 0u) ||
+        !chanlist_jump(&s, 211) || s.pos != CHAN_COUNT - 1 ||
+        chan_entries[s.pos].idx != 211) {
+        printf("FAIL: jump to 211\n"); fails++;
+    }
+    if (chanlist_jump(&s, 999) || s.pos != CHAN_COUNT - 1) {
+        printf("FAIL: jump to 999 must fail and keep pos\n"); fails++;
+    }
     printf(fails ? "FAILURES %d\n" : "all chanlist tests passed\n", fails);
     return fails != 0;
 }

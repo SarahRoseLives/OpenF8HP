@@ -42,6 +42,16 @@ static inline bool chanlist_move(ChanListState *s, int delta) {
     return true;
 }
 
+/* Jump to the entry with codeplug index `idx`. Returns false (pos
+ * unchanged) when no entry has that index. */
+static inline bool chanlist_jump(ChanListState *s, uint16_t idx) {
+    if (!s->ch || s->n == 0) return false;
+    for (uint16_t i = 0; i < s->n; i++) {
+        if (s->ch[i].idx == idx) { s->pos = i; return true; }
+    }
+    return false;
+}
+
 /* Current entry, or NULL when empty. */
 static inline const ChanEntry *chanlist_current(const ChanListState *s) {
     if (!s->ch || s->n == 0) return NULL;

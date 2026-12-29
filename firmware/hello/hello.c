@@ -130,6 +130,8 @@ static uint8_t chanlist_active;
 static ChanListState chanlist_state;
 static uint32_t chanlist_saved_hz;
 static uint8_t chanlist_repeat;
+static uint8_t chanlist_num[3];
+static uint8_t chanlist_num_len;
 static uint8_t sq_level = 3;
 static ScanState scan_state;
 static uint16_t scan_draw_pos = 0xFFFF;
@@ -1743,6 +1745,14 @@ static void chanlist_draw(void)
     lcd_text1(6, 16, posbuf, COL_WHITE, COL_BG);
     lcd_text1(6, 28, c->name, COL_WHITE, COL_BG);
     lcd_text1(6, 40, f, COL_WHITE, COL_BG);
+    lcd_fill_rect(6, 52, 148, 9, COL_BG);
+    if (chanlist_num_len) {          /* pending channel number */
+        lcd_text1(6, 52, "CH>", COL_BLUE, COL_BG);
+        for (uint8_t i = 0; i < chanlist_num_len; i++) {
+            lcd_char1((uint16_t)(24 + i * 6), 52,
+                      (char)('0' + chanlist_num[i]), COL_WHITE, COL_BG);
+        }
+    }
     lcd_text1(6, 105, "UP/DN BROWSE #=SELECT EXIT=CANCEL", COL_GRAY, COL_BG);
 }
 
@@ -1757,17 +1767,40 @@ static void chanlist_preview(void)
 
 static void chanlist_key(uint8_t key, bool tx)
 {
+    int d = key_digit(key);
+    if (d >= 0) {                /* digit: punch in a channel number */
+        if (chanlist_num_len < 3) {
+            chanlist_num[chanlist_num_len++] = (uint8_t)d;
+        }
+        chanlist_draw();         /* show pending number, no retune */
+        return;
+    }
     if (key == 0x12) {           /* Up: next */
+        chanlist_num_len = 0;
         if (chanlist_move(&chanlist_state, 1)) chanlist_preview();
     } else if (key == 0x13) {    /* Down: previous */
+        chanlist_num_len = 0;
         if (chanlist_move(&chanlist_state, -1)) chanlist_preview();
     } else if (key == 0x0F || key == 0x11) {   /* # / Menu: select */
+        if (chanlist_num_len) {  /* by punched-in number (codeplug index) */
+            uint16_t want = 0;
+            for (uint8_t i = 0; i < chanlist_num_len; i++) {
+                want = (uint16_t)(want * 10u + chanlist_num[i]);
+            }
+            chanlist_num_len = 0;
+            if (!chanlist_jump(&chanlist_state, want)) {
+                chanlist_draw(); /* no such channel: stay, clear number */
+                return;
+            }
+            chanlist_preview();
+        }
         const ChanEntry *c = chanlist_current(&chanlist_state);
         chanlist_active = 0;
         if (c) vfo_set(c->hz, tx);
         draw_command(false, rf_rssi());        /* full redraw: vfo_set only draws the line */
     } else if (key == 0x14) {    /* Exit: cancel, restore */
         chanlist_active = 0;
+        chanlist_num_len = 0;
         if (vfo_hz != chanlist_saved_hz) vfo_set(chanlist_saved_hz, tx);
         draw_command(false, rf_rssi());        /* full redraw */
     }
@@ -1781,6 +1814,7 @@ static void chanlist_open_ui(bool tx)
         return;
     }
     chanlist_saved_hz = vfo_hz;
+    chanlist_num_len = 0;
     chanlist_active = 1;
     scan_band = 0xFF;            /* force front-end switch on first preview */
     lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);  /* one full clear on open */
