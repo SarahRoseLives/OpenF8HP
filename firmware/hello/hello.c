@@ -1765,10 +1765,11 @@ static void chanlist_key(uint8_t key, bool tx)
         const ChanEntry *c = chanlist_current(&chanlist_state);
         chanlist_active = 0;
         if (c) vfo_set(c->hz, tx);
+        draw_command(false, rf_rssi());        /* full redraw: vfo_set only draws the line */
     } else if (key == 0x14) {    /* Exit: cancel, restore */
         chanlist_active = 0;
         if (vfo_hz != chanlist_saved_hz) vfo_set(chanlist_saved_hz, tx);
-        else draw_command(false, rf_rssi());
+        draw_command(false, rf_rssi());        /* full redraw */
     }
 }
 
