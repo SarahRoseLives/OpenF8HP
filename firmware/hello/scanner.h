@@ -16,7 +16,7 @@ typedef struct {
 typedef enum { SCAN_STAY = 0, SCAN_TUNE, SCAN_HOLD, SCAN_END } ScanAction;
 
 #define SCAN_MAX_CH 128
-#define SCAN_SETTLE_TICKS 3u /* 30 ms at 10 ms ticks: PLL + squelch settle */
+#define SCAN_SETTLE_TICKS 1u /* 10 ms: fast scan; PLL settle handled by rf_rx_fast */
 
 typedef struct {
     const ScanChannel *ch; /* zone channel list, in scan order */

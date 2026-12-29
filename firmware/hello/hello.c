@@ -1287,6 +1287,27 @@ static void rf_rx(uint32_t hz)
     ctcss_apply();
 }
 
+/* Fast scan tune: frequency + power only, fast bus, front-end switched
+ * only on VHF/UHF crossing. Assumes rf_init + first rf_rx already done. */
+static uint8_t scan_band = 0xFF;
+static void rf_rx_fast(uint32_t hz)
+{
+    uint8_t band = hz < 300000000u ? 1 : 0;
+    if (band != scan_band) {
+        scan_band = band;
+        if (band) { rf_gpio(0x20, 1); rf_gpio(0x40, 0); }
+        else { rf_gpio(0x8, 0); rf_gpio(0x4, 0); }
+    }
+    rf_write_reg_fast(0x37, rf_chip_id == 0x4829 ? 0x9F1F : 0x1F0F);
+    rf_write_reg_fast(0x30, 0x0000);
+    rf_write_reg_fast(0x38, (uint16_t)((hz / 10) & 0xFFFF));
+    rf_write_reg_fast(0x39, (uint16_t)((hz / 10) >> 16));
+    rf_write_reg_fast(0x43, 0x3028);
+    rf_write_reg_fast(0x30, 0xBFF1);
+    rf_write_reg_fast(0x47, 0x6140);
+    rf_write_reg_fast(0x48, 0x83FF);
+}
+
 static uint16_t tx_prefix = 0x0004;
 static uint16_t tx_afout = 0x6140;
 static uint16_t tx_mic = 0xE95F;
@@ -1606,16 +1627,26 @@ static void draw_scan(void)
     lcd_rssi_text(104, 96, rssi_drawn);
 }
 
+static void draw_scan_light(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    char f[9];
+    format_hz(f, c->hz);
+    lcd_fill_rect(6, 16, 148, 8, COL_BG);
+    lcd_fill_rect(6, 28, 148, 8, COL_BG);
+    lcd_text1(6, 16, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, f, COL_WHITE, COL_BG);
+}
+
 static void scan_tune_pos(void)
 {
     const ScanChannel *c = &scan_state.ch[scan_state.pos];
     vfo_hz = c->hz;
-    rf_rx(c->hz);
-    squelch_update(rf_rssi());
+    rf_rx_fast(c->hz);
     if (scan_draw_pos != scan_state.pos || scan_draw_held != scan_state.held) {
         scan_draw_pos = scan_state.pos;
         scan_draw_held = scan_state.held;
-        draw_scan();
+        draw_scan_light();
     }
 }
 
@@ -1640,7 +1671,10 @@ static void scan_start_ui(bool tx)
         uart_puts("scan: no usable channel\r\n");
         return;
     }
+    scan_band = 0xFF;               /* force front-end switch on first tune */
     scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
+    rf_rx(zone_channels[scan_state.pos].hz);
+    draw_scan();
     scan_tune_pos();
 }
 

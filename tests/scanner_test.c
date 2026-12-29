@@ -13,18 +13,16 @@ int main(void) {
     CHECK(scan_start(&s, ch, 0, 0) == false);                 /* empty zone */
     CHECK(scan_start(&s, ch, 4, 0) == true);
     CHECK(s.pos == 0);
-    /* settle: 3 ticks of STAY before squelch trusted */
-    CHECK(scan_tick(&s, 99, 50) == SCAN_STAY);
-    CHECK(scan_tick(&s, 99, 50) == SCAN_STAY);
+    /* settle: 1 tick of STAY before squelch trusted */
     CHECK(scan_tick(&s, 99, 50) == SCAN_STAY);
     CHECK(scan_tick(&s, 10, 50) == SCAN_TUNE);
     CHECK(scan_next(&s) && s.pos == 1);                      /* B */
-    for (int i = 0; i < 3; i++) (void)scan_tick(&s, 0, 50);
+    for (int i = 0; i < 1; i++) (void)scan_tick(&s, 0, 50);
     CHECK(scan_tick(&s, 60, 50) == SCAN_HOLD);               /* hold on signal */
     CHECK(scan_tick(&s, 0, 50) == SCAN_HOLD);                /* stay held */
     CHECK(scan_skip(&s) && s.pos == 3);                      /* skip B -> D, C excluded */
     CHECK(scan_is_skipped(&s, 1));
-    for (int i = 0; i < 3; i++) (void)scan_tick(&s, 0, 50);
+    for (int i = 0; i < 1; i++) (void)scan_tick(&s, 0, 50);
     CHECK(scan_tick(&s, 0, 50) == SCAN_TUNE);
     CHECK(scan_next(&s) && s.pos == 0);                      /* wraparound */
     CHECK(scan_skip(&s) && s.pos == 3);                      /* skip A -> D */
@@ -32,7 +30,7 @@ int main(void) {
     CHECK(scan_stop(&s) == 0);                               /* restore start */
     /* one-channel zone */
     CHECK(scan_start(&s, ch, 1, 0) == true);
-    for (int i = 0; i < 3; i++) (void)scan_tick(&s, 0, 50);
+    for (int i = 0; i < 1; i++) (void)scan_tick(&s, 0, 50);
     CHECK(scan_tick(&s, 60, 50) == SCAN_HOLD);
     CHECK(scan_skip(&s) == false);                           /* only channel skipped */
     CHECK(scan_stop(&s) == 0);
