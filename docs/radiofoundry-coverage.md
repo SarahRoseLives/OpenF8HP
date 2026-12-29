@@ -7,7 +7,8 @@ Source: https://radiofoundry.org/features/ — inventory date: 2026-12-29
 |---|---|---|
 | Scanner (single zone, keypad/display) | host-tested + compiled | `firmware/hello/scanner.h`, `tests/scanner_test.c` (empty/one-channel/all-skipped/wraparound/hold/resume/temp-skip/restore), `tools/gen_zone.py` from backup `0xB000` zone list. Bench: Band starts, SK1 temp-skips, Exit restores. |
 | Multi-zone selection | not started | needs zone-name table `0xD000` |
-| Channel list (browse all programmed channels) | host-tested + compiled | `firmware/hello/chanlist.h`, `tests/chanlist_test.c`, `tools/gen_chan.py` (115 channels, codeplug order). `*` opens, Up/Down preview-tune, `#`/Menu selects (writes active VFO), Exit restores. Bench pending. |
+| Channel list (browse all programmed channels) | bench-verified | `firmware/hello/chanlist.h`, `tests/chanlist_test.c`, `tools/gen_chan.py` (115 channels, codeplug order). `*` opens, Up/Down preview-tune (`rf_rx_fast`), digits punch in codeplug index, `#`/Menu selects (writes active VFO), Exit restores. Bench: speed + punch-in verified by user 2026-12-29. |
+| BEEP (keypress beep) | host-tested + compiled, bench pending | `firmware/hello/beep.h`, `tests/beep_test.c`; `key_beep()` in `handle_key` — tone chip `0x70`/`0x71`, 1000 Hz, 50 ms. Build `.text 45044`. Bench: press any key, hear beep. |
 | All other RadioFoundry features | not inventoried | fetch features page next |
 
 ## Milestone: scanner (2026-12-29)
