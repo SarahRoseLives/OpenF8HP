@@ -55,3 +55,18 @@ Host: `gcc -Wall -Wextra -std=c11 -o /tmp/chanlist_test tests/chanlist_test.c
 entry FRS 01 462.5625, wrap, empty). Scanner/zone/dtmf tests still pass.
 Bench (not done): flash `hello.kdhx`, `*` → Up/Down → `#` tunes,
 Exit restores.
+
+## Milestone: TRIM + VOX + KEY_ASSIGN + BEEP toggle (2026-12-29)
+
+Changed: `firmware/hello/trim.h` (ppm clamp ±50 step 5, 32-bit split
+`trim_hz` — no `__aeabi_ldivmod`), `firmware/hello/vox.h` (PA0/AFOUT
+thresholds 200 on / 100 off, hang), `hello.c` (menu items 7-10 TRIM /
+SK1 KEY / BEEP / VOX, settings v2 persisted, `trim_hz` applied in
+`rf_rx`/`rf_rx_fast`/`rf_tx`, SK1 dispatch by assignment, VOX polling
+in main loop), `tests/trim_vox_test.c`.
+Build: OK, 11 warnings (10 pre-existing + unused `draw_about`).
+Size: `.text 45516, .data 26, .bss 15615`.
+Host: trim/vox, scanner, zone, dtmf, chanlist, beep, battery all pass.
+Bench (not done): Menu→TRIM ±50ppm retunes; Menu→SK1 KEY cycles
+PA/BEEP/SCAN; Menu→BEEP OFF silences key beeps; Menu→VOX ON keys TX
+from PA0 tap (needs mic-audio-in-TX verification).

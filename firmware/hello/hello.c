@@ -20,6 +20,8 @@
 #include "chan_data.h"
 #include "beep.h"
 #include "battery.h"
+#include "trim.h"
+#include "vox.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -69,7 +71,7 @@ extern const uint32_t stub_blob_len;
 #define FLASH_ADDR REG(FLASH_REG_BASE + 0x14u)
 #define SETTINGS_ADDR 0x0801F000u
 #define SETTINGS_MAGIC 0x4F463848u
-#define SETTINGS_VERSION 1u
+#define SETTINGS_VERSION 2u
 #define TNC_HZ 145100000u
 #define TMR3_BASE 0x40000400u
 #define TMR3_CTRL1 REG(TMR3_BASE + 0x00u)
@@ -158,6 +160,12 @@ static void tnc_background_poll(void);
 static void backlight_activity(void);
 static uint8_t ctcss_index;
 static uint8_t ctcss_edit;
+static int32_t trim_ppm;
+static uint8_t sk1_assign;       /* 0=PA, 1=BEEP, 2=SCAN */
+static uint8_t beep_enabled = 1;
+static uint8_t vox_enabled;
+static VoxState vox_state;
+static int32_t trim_edit;
 
 /* 0 = off; indexes follow the radio's standard CTCSS table. */
 static const uint16_t ctcss_tenths[51] = {
@@ -1280,6 +1288,7 @@ void TMR3_GLOBAL_IRQHandler(void)
 
 static void rf_rx(uint32_t hz)
 {
+    hz = trim_hz(hz, trim_ppm);
     if (hz < 300000000u) {
         rf_gpio(0x20, 1);              /* VHF RX front-end: GPIO5 on */
         rf_gpio(0x40, 0);              /* GPIO6 off */
@@ -1311,6 +1320,7 @@ static void rf_rx(uint32_t hz)
 static uint8_t scan_band = 0xFF;
 static void rf_rx_fast(uint32_t hz)
 {
+    hz = trim_hz(hz, trim_ppm);
     uint8_t band = hz < 300000000u ? 1 : 0;
     if (band != scan_band) {
         scan_band = band;
@@ -1396,9 +1406,9 @@ static void vfo_switch(bool tx)
     print_vfo();
 }
 
-static const char *const menu_names[9] = {
+static const char *const menu_names[12] = {
     "FREQUENCY", "POWER", "SQUELCH", "CTCSS", "STEP",
-    "BACKLIGHT", "KISS TNC", "ABOUT", "EXIT"
+    "BACKLIGHT", "KISS TNC", "TRIM", "SK1 KEY", "BEEP", "VOX", "EXIT"
 };
 
 static void menu_value(uint8_t i, char *value)
@@ -1439,7 +1449,20 @@ static void menu_value(uint8_t i, char *value)
         value[1] = tnc_enabled ? 'N' : 'F';
         value[2] = tnc_enabled ? 0 : 'F';
     } else if (i == 7) {
-        value[0] = 'I'; value[1] = 'N'; value[2] = 'F'; value[3] = 'O'; value[4] = 0;
+        /* TRIM: sign + ppm */
+        int32_t p = trim_ppm;
+        value[0] = p < 0 ? '-' : '+';
+        uint32_t a = p < 0 ? (uint32_t)-p : (uint32_t)p;
+        value[1] = (char)('0' + (a / 10u) % 10u);
+        value[2] = (char)('0' + a % 10u);
+        value[3] = 'p'; value[4] = 'p'; value[5] = 'm'; value[6] = 0;
+    } else if (i == 8) {
+        const char *p = sk1_assign == 1 ? "BEEP" : sk1_assign == 2 ? "SCAN" : "PA";
+        for (uint8_t n = 0; p[n] && n < 8; n++) value[n] = p[n];
+    } else if (i == 9) {
+        value[0] = beep_enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 10) {
+        value[0] = vox_enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
     } else {
         value[0] = 'C'; value[1] = 'L'; value[2] = 'O';
         value[3] = 'S'; value[4] = 'E'; value[5] = 0;
@@ -1448,11 +1471,11 @@ static void menu_value(uint8_t i, char *value)
 
 static void draw_menu_row(uint8_t i, bool selected)
 {
-    uint16_t y = (uint16_t)(32 + i * 9);
+    uint16_t y = (uint16_t)(30 + i * 8);
     uint16_t bg = selected ? COL_DKGRAY : COL_BG;
     uint16_t fg = selected ? COL_WHITE : COL_GRAY;
     char value[9];
-    lcd_fill_rect(6, (uint16_t)(y - 1), 148, 9, bg);
+    lcd_fill_rect(6, (uint16_t)(y - 1), 148, 8, bg);
     lcd_text1(10, y, menu_names[i], fg, bg);
     menu_value(i, value);
     lcd_text1(104, y, value, fg, bg);
@@ -1465,12 +1488,11 @@ static void draw_menu(bool tx)
     lcd_fill_rect(0, 0, 2, LCD_H, COL_BLUE);
     lcd_text(6, 4, "MENU", COL_WHITE, COL_BG);
     lcd_text1(6, 20, "SERVICE SETTINGS", COL_GRAY, COL_BG);
-    lcd_fill_rect(6, 30, 148, 1, COL_GRAY);
-    for (uint8_t i = 0; i < 9; i++) {
+    lcd_fill_rect(6, 28, 148, 1, COL_GRAY);
+    for (uint8_t i = 0; i < 12; i++) {
         draw_menu_row(i, i == menu_index);
     }
-    lcd_fill_rect(6, 112, 148, 1, COL_GRAY);
-    lcd_text1(6, 118, "UP/DOWN MENU=OK EXIT=BACK", COL_GRAY, COL_BG);
+    /* 12 rows fill the screen; no footer. */
 }
 
 static void draw_about(void)
@@ -1522,6 +1544,26 @@ static void draw_ctcss(void)
     lcd_text1(6, 116, "MENU=SET EXIT=BACK", COL_GRAY, COL_BG);
 }
 
+static void draw_trim(void)
+{
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_fill_rect(0, 0, 2, LCD_H, COL_BLUE);
+    lcd_text(6, 4, "TRIM", COL_WHITE, COL_BG);
+    lcd_text1(6, 20, "REFERENCE TRIM PPM", COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 30, 148, 1, COL_GRAY);
+    char b[16];
+    int32_t p = trim_edit;
+    b[0] = p < 0 ? '-' : '+';
+    uint32_t a = p < 0 ? (uint32_t)-p : (uint32_t)p;
+    b[1] = (char)('0' + (a / 10u) % 10u);
+    b[2] = (char)('0' + a % 10u);
+    b[3] = 'p'; b[4] = 'p'; b[5] = 'm'; b[6] = 0;
+    lcd_text1(6, 48, b, COL_WHITE, COL_BG);
+    lcd_text1(6, 92, "UP/DOWN ADJUST", COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 108, 148, 1, COL_GRAY);
+    lcd_text1(6, 116, "MENU=SET EXIT=BACK", COL_GRAY, COL_BG);
+}
+
 static void menu_open(bool tx)
 {
     menu_active = 1;
@@ -1564,6 +1606,25 @@ static void menu_key(uint8_t key, bool tx)
         }
         return;
     }
+    if (menu_screen == 3) { /* TRIM edit */
+        if (key == 0x12) {
+            trim_edit = trim_clamp(trim_edit + TRIM_STEP_PPM);
+            draw_trim();
+        } else if (key == 0x13) {
+            trim_edit = trim_clamp(trim_edit - TRIM_STEP_PPM);
+            draw_trim();
+        } else if (key == 0x11) {
+            trim_ppm = trim_edit;
+            rf_rx(vfo_hz);
+            settings_mark_dirty();
+            menu_screen = 0;
+            draw_menu(tx);
+        } else if (key == 0x14) {
+            menu_screen = 0;
+            draw_menu(tx);
+        }
+        return;
+    }
 
     if (key == 0x12) {
         if (menu_index > 0) {
@@ -1572,7 +1633,7 @@ static void menu_key(uint8_t key, bool tx)
             draw_menu_row(menu_index, true);
         }
     } else if (key == 0x13) {
-        if (menu_index < 8) {
+        if (menu_index < 11) {
             uint8_t old = menu_index++;
             draw_menu_row(old, false);
             draw_menu_row(menu_index, true);
@@ -1615,8 +1676,22 @@ static void menu_key(uint8_t key, bool tx)
             menu_screen = 0;
             draw_command(false, rf_rssi());
         } else if (menu_index == 7) {
-            menu_screen = 1;
-            draw_about();
+            trim_edit = trim_ppm;
+            menu_screen = 3;
+            draw_trim();
+        } else if (menu_index == 8) {
+            sk1_assign = (sk1_assign + 1) % 3;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 9) {
+            beep_enabled = beep_enabled ? 0 : 1;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 10) {
+            vox_enabled = vox_enabled ? 0 : 1;
+            vox_state.active = 0;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
         } else {
             menu_active = 0;
             draw_command(tx, rf_rssi());
@@ -1838,7 +1913,9 @@ static void handle_key(uint8_t key, bool tx)
         return;
     }
     backlight_activity();
-    key_beep();
+    if (beep_enabled) {
+        key_beep();
+    }
     if (menu_active) {
         if (menu_latch || menu_lock) {
             return;
@@ -1928,10 +2005,18 @@ static void handle_key(uint8_t key, bool tx)
         lcd_text1(42, 16, "#=SEND EXIT=CANCEL", COL_GRAY, COL_BG);
     } else if (key == 0x0D) {           /* *: channel list */
         chanlist_open_ui(tx);
-    } else if (key == 0x01) {           /* SK1 cycles PA level */
-        pa_level = (uint8_t)((pa_level + 1) % 3);
-        tx_pa = pa_targets[pa_level];
-        settings_mark_dirty();
+    } else if (key == 0x01) {           /* SK1: assigned function */
+        if (sk1_assign == 1) {          /* BEEP toggle */
+            beep_enabled = beep_enabled ? 0 : 1;
+            settings_mark_dirty();
+        } else if (sk1_assign == 2) {   /* SCAN start/stop */
+            if (scan_state.active) scan_stop_ui();
+            else scan_start_ui(tx);
+        } else {                        /* PA cycle (default) */
+            pa_level = (uint8_t)((pa_level + 1) % 3);
+            tx_pa = pa_targets[pa_level];
+            settings_mark_dirty();
+        }
         draw_command(tx, rf_rssi());
     } else if (key == 0x0C) {           /* A/B: switch VFO */
         vfo_switch(tx);
@@ -1954,6 +2039,7 @@ static void handle_key(uint8_t key, bool tx)
 
 static void rf_tx(uint32_t hz)
 {
+    hz = trim_hz(hz, trim_ppm);
     rf_write_reg(0x47, tx_afout);
     rf_write_reg(0x48, tx_48);
     /* Power: NRF 0x1D0F; NRFB 0x9D1F (vendor TX/runtime power-up value) */
@@ -2361,6 +2447,10 @@ typedef struct {
     uint8_t step_index;
     uint8_t backlight_timeout_idx;
     uint8_t tnc_enabled;
+    int16_t trim_ppm;
+    uint8_t sk1_assign;
+    uint8_t beep_enabled;
+    uint8_t vox_enabled;
     uint32_t vfo_a_hz;
     uint32_t vfo_b_hz;
     uint32_t checksum;
@@ -2394,6 +2484,8 @@ static void settings_load(void)
     if (copy.vfo_active > 1 || copy.pa_level > 2 || copy.sq_level > 9 ||
         copy.ctcss_index > 50 || copy.step_index > 4 ||
         copy.backlight_timeout_idx > 3 || copy.tnc_enabled > 1 ||
+        copy.trim_ppm < TRIM_MIN_PPM || copy.trim_ppm > TRIM_MAX_PPM ||
+        copy.sk1_assign > 2 || copy.beep_enabled > 1 || copy.vox_enabled > 1 ||
         copy.vfo_a_hz < 100000000u || copy.vfo_a_hz > 999999000u ||
         copy.vfo_b_hz < 100000000u || copy.vfo_b_hz > 999999000u) {
         return;
@@ -2408,6 +2500,10 @@ static void settings_load(void)
     step_index = copy.step_index;
     backlight_timeout_idx = copy.backlight_timeout_idx;
     tnc_enabled = copy.tnc_enabled;
+    trim_ppm = copy.trim_ppm;
+    sk1_assign = copy.sk1_assign;
+    beep_enabled = copy.beep_enabled;
+    vox_enabled = copy.vox_enabled;
 }
 
 static void settings_mark_dirty(void)
@@ -2438,6 +2534,10 @@ static void settings_save(void)
     st.step_index = step_index;
     st.backlight_timeout_idx = backlight_timeout_idx;
     st.tnc_enabled = tnc_enabled;
+    st.trim_ppm = (int16_t)trim_ppm;
+    st.sk1_assign = sk1_assign;
+    st.beep_enabled = beep_enabled;
+    st.vox_enabled = vox_enabled;
     st.vfo_a_hz = vfo_a_hz;
     st.vfo_b_hz = vfo_b_hz;
     st.checksum = settings_checksum(&st);
@@ -2762,6 +2862,28 @@ void main(void)
                 if (scan_draw_held != 1) scan_tune_pos();
             } else if (a == SCAN_STAY) {
                 GPIO_BRR(GPIOC) = (1u << 14);   /* settling: mute */
+            }
+        }
+
+        /* VOX: key TX from the PA0/AFOUT mic tap (bench: tap must carry
+         * mic audio in TX; default off). Hang 50 ticks (~500 ms). */
+        if (vox_enabled && !ptt_stable && !menu_active && !scan_state.active) {
+            uint16_t level = adc_sample0();
+            if (!vox_state.active && vox_should_key(&vox_state, level)) {
+                vox_state.active = true;
+                vox_state.hang_ticks = 50;
+                rf_tx(vfo_hz);
+                draw_tx_state(true);
+            } else if (vox_state.active) {
+                if (level >= VOX_OFF_LEVEL) {
+                    vox_state.hang_ticks = 50;
+                } else if (vox_state.hang_ticks) {
+                    vox_state.hang_ticks--;
+                } else if (vox_should_drop(&vox_state, level)) {
+                    vox_state.active = false;
+                    rf_rx(vfo_hz);
+                    draw_tx_state(false);
+                }
             }
         }
 
