@@ -110,7 +110,11 @@ static uint32_t vfo_b_hz = 145100000u;
 static uint8_t vfo_active;
 static uint8_t freq_entry;
 static uint8_t dtmf_entry;
+static uint8_t dtmf_sending;
+static uint8_t dtmf_idx;
+static uint8_t dtmf_phase;
 static void dtmf_send(void);
+static void dtmf_tick(void);
 static char dtmf_buf[12];
 static uint8_t dtmf_len;
 static uint8_t freq_digits[6];
@@ -1896,21 +1900,23 @@ static void rf_tx_tone(uint32_t hz)
     rf_write_reg(0x30, 0xC3FA);        /* TX tone state */
 }
 
-/* Send buffered DTMF on the current VFO. Alternates row/column on
- * reg 0x71 every 1 ms (100 ms per digit, 40 ms gap). */
+/* Non-blocking DTMF: dtmf_send() keys TX once, dtmf_tick() (called once
+ * per ~10 ms main-loop pass) alternates row/column on reg 0x71, 10 ticks
+ * per digit (~100 ms), 4 ticks gap. PTT/keys stay live during send. */
 static void dtmf_send(void)
 {
-    if (!dtmf_len) {
+    if (!dtmf_len || dtmf_sending) {
         return;
     }
-    uint32_t hz = vfo_hz;
+    uint32_t h = vfo_hz;
+    uart_puts("dtmf send\r\n");
     rf_write_reg(0x47, 0x6040);
     rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
     rf_write_reg(0x30, 0x0000);
     rf_write_reg(0x1A, 0x1F80);
-    rf_set_freq(hz);
+    rf_set_freq(h);
     rf_write_reg(0x30, 0x0004);
-    if (hz < 300000000u) {
+    if (h < 300000000u) {
         rf_gpio(0x8, 1);
         rf_gpio(0x10, 0);
     } else {
@@ -1925,25 +1931,41 @@ static void dtmf_send(void)
     rf_write_reg(0x50, 0x3B20);
     rf_write_reg(0x70, 0x8000u | (60u << 8));
     rf_write_reg(0x30, 0xC3FA);
-    for (uint8_t i = 0; i < dtmf_len; i++) {
-        uint16_t row, col;
-        if (!dtmf_pair(dtmf_buf[i], &row, &col)) {
-            continue;
-        }
-        rf_write_reg(0x72, dtmf_tone_word(col));
-        for (uint16_t ms = 0; ms < 100; ms++) {
-            rf_write_reg_fast(0x71, dtmf_tone_word(row));
-            delay_ms(1);
-            rf_write_reg_fast(0x71, dtmf_tone_word(col));
-            delay_ms(1);
-        }
-        rf_write_reg(0x70, 0x0000);
-        delay_ms(40);
-        rf_write_reg(0x70, 0x8000u | (60u << 8));
+    dtmf_idx = 0;
+    dtmf_phase = 0;
+    dtmf_sending = 1;
+}
+
+static void dtmf_tick(void)
+{
+    if (!dtmf_sending) {
+        return;
     }
-    dtmf_len = 0;
-    rf_rx(hz);
-    draw_vfo_line();
+    if (dtmf_idx >= dtmf_len) {
+        dtmf_sending = 0;
+        dtmf_len = 0;
+        rf_rx(vfo_hz);
+        draw_vfo_line();
+        uart_puts("dtmf done\r\n");
+        return;
+    }
+    uint16_t row, col;
+    if (!dtmf_pair(dtmf_buf[dtmf_idx], &row, &col)) {
+        dtmf_idx++;
+        dtmf_phase = 0;
+        return;
+    }
+    if (dtmf_phase < 10) {              /* 10 ticks ~= 100 ms of tone */
+        rf_write_reg_fast(0x71, dtmf_tone_word(dtmf_phase & 1 ? col : row));
+    } else if (dtmf_phase < 14) {       /* 4 ticks ~= 40 ms gap */
+        rf_write_reg(0x70, 0x0000);
+    } else {
+        dtmf_idx++;
+        dtmf_phase = 0;
+        rf_write_reg(0x70, 0x8000u | (60u << 8));
+        return;
+    }
+    dtmf_phase++;
 }
 
 static uint16_t rf_rssi(void)
@@ -2594,6 +2616,7 @@ void main(void)
             }
         }
 
+        dtmf_tick();
         uint8_t key = scan_once();
         if (key != last_key) {
             last_key = key;
