@@ -18,6 +18,7 @@
 #include "dtmf.h"
 #include "chanlist.h"
 #include "chan_data.h"
+#include "beep.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -1821,6 +1822,14 @@ static void chanlist_open_ui(bool tx)
     chanlist_preview();
 }
 
+static void key_beep(void)
+{
+    rf_write_reg(0x70, 0x8000u | (60u << 8));   /* tone1 on, gain 60 */
+    rf_write_reg(0x71, beep_tone_word());       /* 1000 Hz */
+    delay_ms(BEEP_MS);
+    rf_write_reg(0x70, 0x0000);                 /* tone1 off */
+}
+
 static void handle_key(uint8_t key, bool tx)
 {
     if (key == 0xFF) {
@@ -1828,6 +1837,7 @@ static void handle_key(uint8_t key, bool tx)
         return;
     }
     backlight_activity();
+    key_beep();
     if (menu_active) {
         if (menu_latch || menu_lock) {
             return;
