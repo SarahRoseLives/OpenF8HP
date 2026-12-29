@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "splash.h"
+#include "scanner.h"
+#include "zone_data.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -114,6 +116,9 @@ static uint8_t menu_index;
 static uint8_t menu_latch;
 static uint8_t menu_lock;
 static uint8_t sq_level = 3;
+static ScanState scan_state;
+static uint16_t scan_draw_pos = 0xFFFF;
+static uint8_t scan_draw_held = 0xFF;
 static uint8_t step_index = 2;
 static const uint16_t step_hz[5] = {5000, 10000, 12500, 25000, 50000};
 static const char *const step_names[5] = {"5.0", "10.0", "12.5", "25.0", "50.0"};
@@ -1582,6 +1587,76 @@ static void menu_key(uint8_t key, bool tx)
     }
 }
 
+/* ---- Scanner UI (single zone: zone_channels from gen_zone.py) ---- */
+static void draw_scan(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    char f[9];
+    format_hz(f, c->hz);
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_text1(42, 4, "SCAN", COL_BLUE, COL_BG);
+    if (scan_state.held) lcd_text1(96, 4, "HOLD", COL_BLUE, COL_BG);
+    draw_signal(112, 2, rf_rssi());
+    battery_drawn_pct = 255;
+    draw_battery_status();
+    lcd_text1(6, 16, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, f, COL_WHITE, COL_BG);
+    lcd_text1(6, 105, "SK1=SKIP EXIT=STOP", COL_GRAY, COL_BG);
+    rssi_drawn = rf_rssi();
+    lcd_rssi_text(104, 96, rssi_drawn);
+}
+
+static void scan_tune_pos(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    vfo_hz = c->hz;
+    rf_rx(c->hz);
+    squelch_update(rf_rssi());
+    if (scan_draw_pos != scan_state.pos || scan_draw_held != scan_state.held) {
+        scan_draw_pos = scan_state.pos;
+        scan_draw_held = scan_state.held;
+        draw_scan();
+    }
+}
+
+static void scan_stop_ui(void)
+{
+    if (!scan_state.active) return;
+    uint16_t r = scan_stop(&scan_state);
+    scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
+    vfo_hz = scan_state.ch[r].hz;
+    rf_rx(vfo_hz);
+    draw_command(false, rf_rssi());
+}
+
+static void scan_start_ui(bool tx)
+{
+    (void)tx;
+    uint16_t start = 0;
+    for (uint16_t i = 0; i < ZONE_CHANNEL_COUNT; i++) {
+        if (zone_channels[i].hz == vfo_hz) { start = i; break; }
+    }
+    if (!scan_start(&scan_state, zone_channels, ZONE_CHANNEL_COUNT, start)) {
+        uart_puts("scan: no usable channel\r\n");
+        return;
+    }
+    scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
+    scan_tune_pos();
+}
+
+static void scan_key(uint8_t key)
+{
+    if (key == 0x14 || key == 0x10) {          /* Exit / Band: stop, restore */
+        scan_stop_ui();
+    } else if (key == 0x01) {                  /* SK1: temp skip current */
+        if (scan_skip(&scan_state)) scan_tune_pos();
+        else scan_stop_ui();
+    } else if (key == 0x12 || key == 0x13) {   /* Up/Down: advance */
+        if (scan_next(&scan_state)) scan_tune_pos();
+        else scan_stop_ui();
+    }
+}
+
 static void handle_key(uint8_t key, bool tx)
 {
     if (key == 0xFF) {
@@ -1594,6 +1669,10 @@ static void handle_key(uint8_t key, bool tx)
             return;
         }
         menu_key(key, tx);
+        return;
+    }
+    if (scan_state.active) {
+        scan_key(key);
         return;
     }
 
@@ -1656,6 +1735,8 @@ static void handle_key(uint8_t key, bool tx)
         }
     } else if (key == 0x11) {           /* Menu */
         menu_open(tx);
+    } else if (key == 0x10) {           /* Band: start scan (single zone) */
+        scan_start_ui(tx);
     }
 }
 
@@ -2392,6 +2473,19 @@ void main(void)
             handle_key(key, ptt_stable);
         }
 
+        if (scan_state.active && !ptt_stable && !menu_active) {
+            ScanAction a = scan_tick(&scan_state, rf_rssi(), squelch_threshold());
+            if (a == SCAN_TUNE) {
+                if (scan_next(&scan_state)) scan_tune_pos();
+                else scan_stop_ui();
+            } else if (a == SCAN_HOLD) {
+                squelch_update(rf_rssi());
+                if (scan_draw_held != 1) scan_tune_pos();
+            } else if (a == SCAN_STAY) {
+                GPIO_BRR(GPIOC) = (1u << 14);   /* settling: mute */
+            }
+        }
+
         uint8_t ptt = ((GPIO_IDR(GPIOA) & (1u << 10)) ? 0 : 1) |
                       ((vkey_mask & VKEY_PTT) ? 1 : 0);
         if (ptt != ptt_stable) {
@@ -2407,7 +2501,11 @@ void main(void)
                     menu_active = 0;
                     menu_screen = 0;
                     GPIO_BRR(GPIOC) = (1u << 14);   /* speaker amp off */
-                    rf_tx(vfo_hz);
+                    if (scan_state.active) {
+                        scan_stop_ui();             /* PTT: RX-only, stop scan */
+                    } else {
+                        rf_tx(vfo_hz);
+                    }
                     if (from_overlay) {
                         draw_command(true, rf_rssi());
                     } else {
