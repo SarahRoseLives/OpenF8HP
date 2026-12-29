@@ -219,7 +219,6 @@ observed the other keys in that row but not `3` itself.
 ## Battery and PA
 
 - Battery ADC is channel 1 (PA1); measured raw 48..70 spans empty..full (62 -> ~63%). Low battery turns the icon red.
-- Battery ADC is channel 1 (PA1); measured raw 48..70 spans empty..full (62 -> ~63%). Low battery turns the icon red.
 - PA targets: LOW `0x40D7`, MID `0x48D7`, HIGH `0x64D7`; SK1 cycles them.
 - 60 s TX timeout; the carrier drops until PTT is released.
 
