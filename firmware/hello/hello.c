@@ -24,6 +24,8 @@
 #include "vox.h"
 #include "rxext.h"
 #include "fmtx.h"
+#include "dualwatch.h"
+#include "zone_edit.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -133,6 +135,8 @@ static uint8_t menu_index;
 static uint8_t menu_latch;
 static uint8_t menu_lock;
 static uint8_t chanlist_active;
+static uint8_t chan_skips[115];
+static DualWatchState dw_state;
 static ChanListState chanlist_state;
 static uint32_t chanlist_saved_hz;
 static uint8_t chanlist_repeat;
@@ -1410,10 +1414,10 @@ static void vfo_switch(bool tx)
     print_vfo();
 }
 
-static const char *const menu_names[14] = {
+static const char *const menu_names[15] = {
     "FREQUENCY", "POWER", "SQUELCH", "CTCSS", "STEP",
     "BACKLIGHT", "KISS TNC", "TRIM", "SK1 KEY", "BEEP",
-    "VOX", "RX EXT", "FM TX TONES", "EXIT"
+    "VOX", "RX EXT", "FM TX TONES", "DUAL WATCH", "EXIT"
 };
 
 static void menu_value(uint8_t i, char *value)
@@ -1472,6 +1476,8 @@ static void menu_value(uint8_t i, char *value)
         value[0] = rx_ext ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
     } else if (i == 12) {
         value[0] = fmtx_tones ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 13) {
+        value[0] = dw_state.enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
     } else {
         value[0] = 'C'; value[1] = 'L'; value[2] = 'O';
         value[3] = 'S'; value[4] = 'E'; value[5] = 0;
@@ -1498,7 +1504,7 @@ static void draw_menu(bool tx)
     lcd_text(6, 4, "MENU", COL_WHITE, COL_BG);
     lcd_text1(6, 20, "SERVICE SETTINGS", COL_GRAY, COL_BG);
     lcd_fill_rect(6, 28, 148, 1, COL_GRAY);
-    for (uint8_t i = 0; i < 14; i++) {
+    for (uint8_t i = 0; i < 15; i++) {
         draw_menu_row(i, i == menu_index);
     }
     /* 14 rows fill the screen; no footer. */
@@ -1642,7 +1648,7 @@ static void menu_key(uint8_t key, bool tx)
             draw_menu_row(menu_index, true);
         }
     } else if (key == 0x13) {
-        if (menu_index < 13) {
+        if (menu_index < 14) {
             uint8_t old = menu_index++;
             draw_menu_row(old, false);
             draw_menu_row(menu_index, true);
@@ -1707,6 +1713,11 @@ static void menu_key(uint8_t key, bool tx)
             draw_menu_row(menu_index, true);
         } else if (menu_index == 12) {
             fmtx_tones = fmtx_tones ? 0 : 1;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 13) {
+            dw_state.enabled = dw_state.enabled ? false : true;
+            dw_state.ticks = 0;
             settings_mark_dirty();
             draw_menu_row(menu_index, true);
         } else {
@@ -1777,17 +1788,27 @@ static void scan_start_ui(bool tx)
 {
     (void)tx;
     const Zone *z = &zones[scan_zone_idx];
-    uint16_t start = 0;
+    /* Session skip flags from the channel list (ZONE_EDIT). */
+    static ScanChannel filtered[32];
+    uint16_t fn = 0;
     for (uint16_t i = 0; i < z->n; i++) {
-        if (z->ch[i].hz == vfo_hz) { start = i; break; }
+        uint8_t skipped = 0;
+        for (uint16_t j = 0; j < CHAN_COUNT; j++) {
+            if (chan_skips[j] && chan_entries[j].hz == z->ch[i].hz) { skipped = 1; break; }
+        }
+        if (!skipped && fn < 32) filtered[fn++] = z->ch[i];
     }
-    if (!scan_start(&scan_state, z->ch, z->n, start)) {
+    uint16_t start = 0;
+    for (uint16_t i = 0; i < fn; i++) {
+        if (filtered[i].hz == vfo_hz) { start = i; break; }
+    }
+    if (!scan_start(&scan_state, filtered, fn, start)) {
         uart_puts("scan: no usable channel\r\n");
         return;
     }
     scan_band = 0xFF;               /* force front-end switch on first tune */
     scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
-    rf_rx(z->ch[scan_state.pos].hz);
+    rf_rx(scan_state.ch[scan_state.pos].hz);
     draw_scan();
     scan_tune_pos();
 }
@@ -1869,7 +1890,11 @@ static void chanlist_key(uint8_t key, bool tx)
         chanlist_draw();         /* show pending number, no retune */
         return;
     }
-    if (key == 0x12) {           /* Up: next */
+    if (key == 0x01) {           /* SK1: toggle scan-skip (session) */
+        chanlist_num_len = 0;
+        (void)zone_skip_toggle(chan_skips, CHAN_COUNT, chanlist_state.pos);
+        chanlist_draw();
+    } else if (key == 0x12) {           /* Up: next */
         chanlist_num_len = 0;
         if (chanlist_move(&chanlist_state, 1)) chanlist_preview();
     } else if (key == 0x13) {    /* Down: previous */
@@ -2913,6 +2938,16 @@ void main(void)
                     rf_rx(vfo_hz);
                     draw_tx_state(false);
                 }
+            }
+        }
+
+        if (dw_state.enabled && !ptt_stable && !menu_active && !scan_state.active && !chanlist_active) {
+            if (++dw_state.ticks >= DW_HOLD_TICKS) {
+                dw_state.ticks = 0;
+                vfo_active ^= 1u;
+                vfo_hz = vfo_active ? vfo_b_hz : vfo_a_hz;
+                rf_rx(vfo_hz);
+                draw_vfo_line_only();
             }
         }
 

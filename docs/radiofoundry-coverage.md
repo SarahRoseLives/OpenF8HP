@@ -83,3 +83,15 @@ Host: all 9 tests pass. Bench (not done): RX EXT ON tunes 30 MHz;
 PTT keys 1750 Hz burst + roger beep on release.
 DCS: **unsupported** — no DCS register evidence (CTCSS via `0x07`/`0x51`
 tone words only); SUBTONE = CTCSS only.
+
+## Milestone: DUAL_WATCH + ZONE_EDIT (2026-12-29)
+
+Changed: `firmware/hello/dualwatch.h` (500 ms A/B alternation),
+`firmware/hello/zone_edit.h` (session skip toggle), `hello.c` (menu 13
+DUAL WATCH, SK1 in channel list toggles scan-skip, `scan_start_ui`
+filters skipped channels, main-loop dual-watch), `tests/dualwatch_zoneedit_test.c`.
+Build: OK, 11 warnings. Size: `.text 46340, .data 26, .bss 16375`.
+Host: all 10 tests pass. Bench (not done): DUAL WATCH ON alternates
+A/B every 500 ms; chanlist SK1 skips channel from next scan.
+Remaining: CHANNEL_EDIT, SIG_TONES, HOSTLINK/CPS (host-side), DCS
+unsupported (no register evidence).
