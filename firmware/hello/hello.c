@@ -136,6 +136,7 @@ static uint8_t menu_latch;
 static uint8_t menu_lock;
 static uint8_t chanlist_active;
 static uint8_t chan_skips[115];
+static int32_t chan_edit[115];
 static DualWatchState dw_state;
 static ChanListState chanlist_state;
 static uint32_t chanlist_saved_hz;
@@ -1836,7 +1837,8 @@ static void chanlist_draw(void)
     const ChanEntry *c = chanlist_current(&chanlist_state);
     if (!c) return;
     char f[9];
-    format_hz(f, c->hz);
+    uint32_t shown_hz = (uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]);
+    format_hz(f, shown_hz);
     lcd_fill_rect(6, 4, 148, 9, COL_BG);
     lcd_fill_rect(6, 16, 148, 9, COL_BG);
     lcd_fill_rect(6, 28, 148, 9, COL_BG);
@@ -1875,7 +1877,7 @@ static void chanlist_preview(void)
 {
     const ChanEntry *c = chanlist_current(&chanlist_state);
     if (!c) return;
-    vfo_hz = c->hz;
+    vfo_hz = (uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]);
     rf_rx_fast(vfo_hz);          /* fast bus, front-end only on band change */
     chanlist_draw();
 }
@@ -1890,7 +1892,12 @@ static void chanlist_key(uint8_t key, bool tx)
         chanlist_draw();         /* show pending number, no retune */
         return;
     }
-    if (key == 0x01) {           /* SK1: toggle scan-skip (session) */
+    if (key == 0x00) {           /* SK2: CHANNEL_EDIT, +step (session) */
+        if (chanlist_state.pos < CHAN_COUNT) {
+            chan_edit[chanlist_state.pos] += (int32_t)step_hz[step_index];
+            chanlist_preview();
+        }
+    } else if (key == 0x01) {           /* SK1: toggle scan-skip (session) */
         chanlist_num_len = 0;
         (void)zone_skip_toggle(chan_skips, CHAN_COUNT, chanlist_state.pos);
         chanlist_draw();
@@ -1915,7 +1922,7 @@ static void chanlist_key(uint8_t key, bool tx)
         }
         const ChanEntry *c = chanlist_current(&chanlist_state);
         chanlist_active = 0;
-        if (c) vfo_set(c->hz, tx);
+        if (c) vfo_set((uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]), tx);
         draw_command(false, rf_rssi());        /* full redraw: vfo_set only draws the line */
     } else if (key == 0x14) {    /* Exit: cancel, restore */
         chanlist_active = 0;

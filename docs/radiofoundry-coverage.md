@@ -95,3 +95,13 @@ Host: all 10 tests pass. Bench (not done): DUAL WATCH ON alternates
 A/B every 500 ms; chanlist SK1 skips channel from next scan.
 Remaining: CHANNEL_EDIT, SIG_TONES, HOSTLINK/CPS (host-side), DCS
 unsupported (no register evidence).
+
+## Milestone: CHANNEL_EDIT (2026-12-29)
+
+SK2 in channel list steps the previewed channel's frequency by the
+current step (session RAM delta, applied in draw/preview/select).
+Build: OK, 11 warnings. Size: `.text 46448, .data 26, .bss 16835`.
+Host: all 10 tests pass. Bench (not done): chanlist SK2 retunes preview.
+SIG_TONES: covered by DTMF + FM_TX_TONES (1750) + CTCSS. HOSTLINK/CPS:
+existing KDH/UART tools (`tools/backup.py`, `read_eeprom.py`,
+`flash_live.py`); no new radio work needed.
