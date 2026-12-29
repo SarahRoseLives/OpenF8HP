@@ -1725,18 +1725,21 @@ static void chanlist_draw(void)
     lcd_fill_rect(6, 28, 148, 9, COL_BG);
     lcd_fill_rect(6, 40, 148, 9, COL_BG);
     lcd_text1(42, 4, "CH LIST", COL_BLUE, COL_BG);
-    char posbuf[16] = "CH ";
-    /* show codeplug index, then name, then frequency */
-    char ib[4];
+    char posbuf[8] = "CH ";
     uint32_t v = c->idx;
-    for (int i = 3; i >= 0; i--) { ib[i] = (char)('0' + (v % 10u)); v /= 10u; }
-    ib[3] = 0;
-    /* trim leading zeros from ib */
-    int k = 0;
-    while (k < 3 && ib[k] == '0') k++;
-    posbuf[3] = 0;
-    for (int i = 0; i < 4 - k; i++) posbuf[3 + i] = ib[k + i];
-    posbuf[3 + (4 - k)] = 0;
+    int n = 3;                       /* decimal, no leading zeros */
+    if (v == 0) {
+        posbuf[n++] = '0';
+    }
+    while (v) {
+        posbuf[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    /* reverse the digits in place */
+    for (int i = 3, j = n - 1; i < j; i++, j--) {
+        char t = posbuf[i]; posbuf[i] = posbuf[j]; posbuf[j] = t;
+    }
+    posbuf[n] = 0;
     lcd_text1(6, 16, posbuf, COL_WHITE, COL_BG);
     lcd_text1(6, 28, c->name, COL_WHITE, COL_BG);
     lcd_text1(6, 40, f, COL_WHITE, COL_BG);
@@ -1779,6 +1782,7 @@ static void chanlist_open_ui(bool tx)
     chanlist_saved_hz = vfo_hz;
     chanlist_active = 1;
     scan_band = 0xFF;            /* force front-end switch on first preview */
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);  /* one full clear on open */
     chanlist_preview();
 }
 
@@ -2783,7 +2787,7 @@ void main(void)
         }
         delay_ms(10);
 
-        if (!ptt_stable && !menu_active && ++tick % 10 == 0) {
+        if (!ptt_stable && !menu_active && !chanlist_active && ++tick % 10 == 0) {
             uint16_t rssi = rf_rssi();
             squelch_update(rssi);
             if (tick % 50 == 0) {
