@@ -19,6 +19,7 @@
 #include "chanlist.h"
 #include "chan_data.h"
 #include "beep.h"
+#include "battery.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -2277,20 +2278,13 @@ static uint16_t adc_sample0(void)
 
 static uint8_t battery_percent(uint16_t raw)
 {
-    /* PA1 battery divider, calibrated for the 2S pack:
-     * 605 raw = 6.0 V empty, 845 raw = 8.4 V full. */
-    if (raw <= 605) {
-        return 0;
-    }
-    if (raw >= 845) {
-        return 100;
-    }
-    return (uint8_t)((raw - 605) * 100u / 240u);
+    return battery_pct_from_raw(raw);
 }
 
 static void battery_update(void)
 {
-    battery_raw = adc_read(1);
+    (void)adc_read(1);   /* discard: first read after a channel switch is stale */
+    battery_raw = battery_median3(adc_read(1), adc_read(1), adc_read(1));
     battery_pct = battery_percent(battery_raw);
 }
 
