@@ -15,6 +15,7 @@
 #include "splash.h"
 #include "scanner.h"
 #include "zone_data.h"
+#include "dtmf.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -108,6 +109,10 @@ static uint32_t vfo_a_hz = 446000000u;
 static uint32_t vfo_b_hz = 145100000u;
 static uint8_t vfo_active;
 static uint8_t freq_entry;
+static uint8_t dtmf_entry;
+static void dtmf_send(void);
+static char dtmf_buf[12];
+static uint8_t dtmf_len;
 static uint8_t freq_digits[6];
 static uint8_t freq_len;
 static uint8_t menu_active;
@@ -1718,6 +1723,31 @@ static void handle_key(uint8_t key, bool tx)
     }
 
     int d = key_digit(key);
+    if (dtmf_entry) {
+        if (d >= 0 && dtmf_len < 12) {
+            dtmf_buf[dtmf_len++] = (char)('0' + d);
+        } else if (key == 0x0D && dtmf_len < 12) {   /* * */
+            dtmf_buf[dtmf_len++] = '*';
+        } else if (key == 0x0F && dtmf_len < 12) {   /* # */
+            dtmf_buf[dtmf_len++] = '#';
+        } else if (key == 0x0C && dtmf_len < 12) {   /* A/B -> A */
+            dtmf_buf[dtmf_len++] = 'A';
+        } else if (key == 0x14) {                    /* Exit = cancel */
+            dtmf_entry = 0;
+            draw_vfo_line();
+            return;
+        }
+        lcd_fill_rect(6, 16, 120, 9, COL_BG);
+        lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
+        for (uint8_t i = 0; i < dtmf_len; i++) {
+            lcd_char1((uint16_t)(42 + i * 6), 16, dtmf_buf[i], COL_WHITE, COL_BG);
+        }
+        if (key == 0x0F && dtmf_len > 0) {          /* # sends */
+            dtmf_entry = 0;
+            dtmf_send();
+        }
+        return;
+    }
     if (freq_entry) {
         if (d >= 0) {
             if (freq_len < 6) {
@@ -1757,6 +1787,12 @@ static void handle_key(uint8_t key, bool tx)
         freq_len = 1;
         freq_digits[0] = (uint8_t)d;
         draw_entry_start();
+    } else if (key == 0x00) {           /* SK2: DTMF entry */
+        dtmf_entry = 1;
+        dtmf_len = 0;
+        lcd_fill_rect(6, 16, 120, 9, COL_BG);
+        lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
+        lcd_text1(42, 16, "#=SEND EXIT=CANCEL", COL_GRAY, COL_BG);
     } else if (key == 0x01) {           /* SK1 cycles PA level */
         pa_level = (uint8_t)((pa_level + 1) % 3);
         tx_pa = pa_targets[pa_level];
@@ -1858,6 +1894,56 @@ static void rf_tx_tone(uint32_t hz)
     rf_write_reg(0x70, 0x8000 | (60 << 8)); /* Tone1, gain 60 */
     rf_write_reg(0x71, 10324);         /* 1 kHz */
     rf_write_reg(0x30, 0xC3FA);        /* TX tone state */
+}
+
+/* Send buffered DTMF on the current VFO. Alternates row/column on
+ * reg 0x71 every 1 ms (100 ms per digit, 40 ms gap). */
+static void dtmf_send(void)
+{
+    if (!dtmf_len) {
+        return;
+    }
+    uint32_t hz = vfo_hz;
+    rf_write_reg(0x47, 0x6040);
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
+    rf_write_reg(0x30, 0x0000);
+    rf_write_reg(0x1A, 0x1F80);
+    rf_set_freq(hz);
+    rf_write_reg(0x30, 0x0004);
+    if (hz < 300000000u) {
+        rf_gpio(0x8, 1);
+        rf_gpio(0x10, 0);
+    } else {
+        rf_gpio(0x8, 0);
+        rf_gpio(0x4, 0);
+    }
+    rf_write_reg(0x36, 0x64D7);
+    rf_write_reg(0x51, 0x0000);
+    rf_write_reg(0x07, 0x0000);
+    rf_write_reg(0x08, 0x0000);
+    rf_write_reg(0x40, 0x34EA);
+    rf_write_reg(0x50, 0x3B20);
+    rf_write_reg(0x70, 0x8000u | (60u << 8));
+    rf_write_reg(0x30, 0xC3FA);
+    for (uint8_t i = 0; i < dtmf_len; i++) {
+        uint16_t row, col;
+        if (!dtmf_pair(dtmf_buf[i], &row, &col)) {
+            continue;
+        }
+        rf_write_reg(0x72, dtmf_tone_word(col));
+        for (uint16_t ms = 0; ms < 100; ms++) {
+            rf_write_reg_fast(0x71, dtmf_tone_word(row));
+            delay_ms(1);
+            rf_write_reg_fast(0x71, dtmf_tone_word(col));
+            delay_ms(1);
+        }
+        rf_write_reg(0x70, 0x0000);
+        delay_ms(40);
+        rf_write_reg(0x70, 0x8000u | (60u << 8));
+    }
+    dtmf_len = 0;
+    rf_rx(hz);
+    draw_vfo_line();
 }
 
 static uint16_t rf_rssi(void)
