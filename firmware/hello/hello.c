@@ -1608,7 +1608,8 @@ static void menu_key(uint8_t key, bool tx)
     }
 }
 
-/* ---- Scanner UI (single zone: zone_channels from gen_zone.py) ---- */
+/* ---- Scanner UI (zones from gen_zone.py; SK2 cycles zone) ---- */
+static uint16_t scan_zone_idx;
 static void draw_scan(void)
 {
     const ScanChannel *c = &scan_state.ch[scan_state.pos];
@@ -1616,6 +1617,7 @@ static void draw_scan(void)
     format_hz(f, c->hz);
     lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
     lcd_text1(42, 4, "SCAN", COL_BLUE, COL_BG);
+    lcd_text1(6, 4, zones[scan_zone_idx].name, COL_BLUE, COL_BG);
     if (scan_state.held) lcd_text1(96, 4, "HOLD", COL_BLUE, COL_BG);
     draw_signal(112, 2, rf_rssi());
     battery_drawn_pct = 255;
@@ -1663,17 +1665,18 @@ static void scan_stop_ui(void)
 static void scan_start_ui(bool tx)
 {
     (void)tx;
+    const Zone *z = &zones[scan_zone_idx];
     uint16_t start = 0;
-    for (uint16_t i = 0; i < ZONE_CHANNEL_COUNT; i++) {
-        if (zone_channels[i].hz == vfo_hz) { start = i; break; }
+    for (uint16_t i = 0; i < z->n; i++) {
+        if (z->ch[i].hz == vfo_hz) { start = i; break; }
     }
-    if (!scan_start(&scan_state, zone_channels, ZONE_CHANNEL_COUNT, start)) {
+    if (!scan_start(&scan_state, z->ch, z->n, start)) {
         uart_puts("scan: no usable channel\r\n");
         return;
     }
     scan_band = 0xFF;               /* force front-end switch on first tune */
     scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
-    rf_rx(zone_channels[scan_state.pos].hz);
+    rf_rx(z->ch[scan_state.pos].hz);
     draw_scan();
     scan_tune_pos();
 }
@@ -1685,6 +1688,10 @@ static void scan_key(uint8_t key)
     } else if (key == 0x01) {                  /* SK1: temp skip current */
         if (scan_skip(&scan_state)) scan_tune_pos();
         else scan_stop_ui();
+    } else if (key == 0x00) {                  /* SK2: next zone, restart */
+        scan_zone_idx = (uint16_t)((scan_zone_idx + 1) % ZONE_COUNT);
+        scan_stop(&scan_state);
+        scan_start_ui(false);
     } else if (key == 0x12 || key == 0x13) {   /* Up/Down: advance */
         if (scan_next(&scan_state)) scan_tune_pos();
         else scan_stop_ui();
