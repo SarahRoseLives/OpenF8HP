@@ -105,12 +105,3 @@ Host: all 10 tests pass. Bench (not done): chanlist SK2 retunes preview.
 SIG_TONES: covered by DTMF + FM_TX_TONES (1750) + CTCSS. HOSTLINK/CPS:
 existing KDH/UART tools (`tools/backup.py`, `read_eeprom.py`,
 `flash_live.py`); no new radio work needed.
-
-## Milestone: boot image (2026-12-30)
-
-`tools/gen_splash.py` cover-crops the supplied photo to 160x128 and
-median-cut quantizes to the existing 16-color RGB565 splash format
-(`firmware/hello/splash.c`, unchanged `lcd_blit_splash` path).
-Build: OK, 11 warnings. Size: `.text 46448, .data 26, .bss 16835`
-(same as before — same array size). Host: all 10 tests pass.
-Bench (not done): flash and confirm photo on boot (1200 ms splash).
