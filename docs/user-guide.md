@@ -109,12 +109,3 @@ menu. Rows:
   bench check that the tap carries mic audio in TX.
 - **BEEP ON**: every key press beeps (1000 Hz, 50 ms).
 
-## Boot image
-
-Power-on shows the supplied photo for ~1.2 s, then the main screen.
-Regenerate with:
-
-```sh
-python3 tools/gen_splash.py <photo.png> firmware/hello/splash.c
-PATH=/usr/bin:$PATH make -C firmware/hello
-```
