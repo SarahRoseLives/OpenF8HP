@@ -1950,6 +1950,8 @@ static void chanlist_open_ui(bool tx)
 
 /* ---- Spectrum / waterfall (80 cols, rf_rx_fast + RSSI) ---- */
 static uint8_t spec_active;
+static uint8_t spec_locked;          /* dwell on a strong signal until it drops */
+static uint32_t spec_lock_hz;
 static SpecState spec_state;
 static uint8_t spec_hist[SPEC_ROWS][SPEC_COLS];
 static uint8_t spec_peaks[SPEC_COLS];
@@ -1974,7 +1976,7 @@ static void spec_draw(void)
     char f[9];
     format_hz(f, spec_state.center_hz);
     lcd_fill_rect(0, 0, LCD_W, 16, COL_BG);
-    lcd_text1(42, 4, "SPECTRUM", COL_BLUE, COL_BG);
+    lcd_text1(42, 4, spec_locked ? "HOLD" : "SPECTRUM", COL_BLUE, COL_BG);
     lcd_text1(6, 4, f, COL_WHITE, COL_BG);
     const char *span = spec_state.span == SPEC_SPAN_2M ? "2M"
                      : spec_state.span == SPEC_SPAN_20M ? "20M" : "200M";
@@ -1986,10 +1988,26 @@ static void spec_draw(void)
 
 static void spec_sweep(void)
 {
+    if (spec_locked) {
+        /* Dwell: stay on the locked frequency (no retune, no 0x30 toggle)
+         * so audio is continuous. Unlock only when the signal drops. */
+        delay_ms(5);
+        if (spec_shade(rf_rssi()) >= SPEC_LOCK_SHADE) {
+            spec_draw();             /* header shows HOLD; waterfall frozen */
+            return;
+        }
+        spec_locked = 0;             /* signal gone: resume sweeping */
+    }
     for (uint8_t c = 0; c < SPEC_COLS; c++) {
-        rf_rx_fast(spec_freq_for_col(&spec_state, c));
+        uint32_t hz = spec_freq_for_col(&spec_state, c);
+        rf_rx_fast(hz);
         delay_ms(2);                 /* PLL + RSSI settle before reading */
         spec_levels[c] = spec_shade(rf_rssi());
+        if (spec_levels[c] >= SPEC_LOCK_SHADE) {
+            spec_locked = 1;         /* stop sweeping: hold this signal */
+            spec_lock_hz = hz;
+            break;
+        }
     }
     spec_peak_update(spec_peaks, spec_levels);
     spec_peak_decay(spec_peaks);
@@ -2002,6 +2020,7 @@ static void spec_sweep(void)
 static void spec_close(void)
 {
     spec_active = 0;
+    spec_locked = 0;
     vfo_hz = spec_saved_hz;
     rf_rx(vfo_hz);
     draw_command(false, rf_rssi());
@@ -2009,6 +2028,7 @@ static void spec_close(void)
 
 static void spec_key(uint8_t key)
 {
+    spec_locked = 0;                 /* any key: resume sweeping */
     uint32_t step = spec_span_hz(spec_state.span) / 8u;
     if (key == 0x12) {                       /* Up: centre +span/8 */
         spec_state.center_hz = spec_clamp_center(spec_state.center_hz + step, spec_state.span, spec_min_hz());
@@ -2031,6 +2051,7 @@ static void spec_open_ui(bool tx)
 {
     (void)tx;
     spec_saved_hz = vfo_hz;
+    spec_locked = 0;
     spec_init(&spec_state, vfo_hz, spec_min_hz());
     memset(spec_hist, 0, sizeof spec_hist);
     memset(spec_peaks, 0, sizeof spec_peaks);
