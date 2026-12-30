@@ -12,7 +12,7 @@
 #define SPEC_ROWS 52          /* waterfall rows (newest at top) */
 #define SPEC_MAX_HZ 999999000u
 #define SPEC_MIN_HZ 30000000u /* 30 MHz: RX_EXT floor; 100 MHz when RX_EXT off */
-#define SPEC_LOCK_SHADE 9      /* shade >= this locks (dwell) on the signal */
+#define SPEC_LOCK_SHADE 7      /* shade >= this locks (dwell) on the signal */
 
 typedef enum { SPEC_SPAN_2M = 0, SPEC_SPAN_20M, SPEC_SPAN_200M, SPEC_SPAN_COUNT } SpecSpan;
 

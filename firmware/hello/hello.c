@@ -1328,6 +1328,21 @@ static void rf_rx(uint32_t hz)
 /* Fast scan tune: frequency + power only, fast bus, front-end switched
  * only on VHF/UHF crossing. Assumes rf_init + first rf_rx already done. */
 static uint8_t scan_band = 0xFF;
+/* Frequency-only tune: writes only 0x38/0x39 (no 0x30/0x37/0x43/0x47/0x48
+ * power/enable/audio resets). Assumes rf_rx/rf_rx_fast already configured
+ * the chip once; avoids the per-tune audio transient. */
+static void rf_rx_freq_only(uint32_t hz)
+{
+    hz = trim_hz(hz, trim_ppm);
+    uint8_t band = hz < 300000000u ? 1 : 0;
+    if (band != scan_band) {
+        scan_band = band;
+        if (band) { rf_gpio(0x20, 1); rf_gpio(0x40, 0); }
+        else { rf_gpio(0x8, 0); rf_gpio(0x4, 0); }
+    }
+    rf_write_reg_fast(0x38, (uint16_t)((hz / 10) & 0xFFFF));
+    rf_write_reg_fast(0x39, (uint16_t)((hz / 10) >> 16));
+}
 static void rf_rx_fast(uint32_t hz)
 {
     hz = trim_hz(hz, trim_ppm);
@@ -1960,19 +1975,8 @@ static uint32_t spec_saved_hz;
 
 static uint32_t spec_min_hz(void) { return rx_ext ? 30000000u : 100000000u; }
 
-static void spec_draw(void)
+static void spec_draw_header(void)
 {
-    /* Waterfall first, then header/footer on top (the window covers
-     * y 16..119, which would otherwise erase the footer). */
-    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
-    lcd_cmd(0x2C);
-    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
-        for (uint8_t c = 0; c < SPEC_COLS; c++) {
-            uint16_t col = spec_color(spec_hist[r][c]);
-            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
-            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
-        }
-    }
     char f[9];
     format_hz(f, spec_state.center_hz);
     lcd_fill_rect(0, 0, LCD_W, 16, COL_BG);
@@ -1986,6 +1990,22 @@ static void spec_draw(void)
     lcd_text1(6, 116, "EXIT=BACK", COL_GRAY, COL_BG);
 }
 
+static void spec_draw(void)
+{
+    /* Waterfall first, then header/footer on top (the window covers
+     * y 16..119, which would otherwise erase the footer). */
+    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
+    lcd_cmd(0x2C);
+    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
+        for (uint8_t c = 0; c < SPEC_COLS; c++) {
+            uint16_t col = spec_color(spec_hist[r][c]);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+        }
+    }
+    spec_draw_header();
+}
+
 static void spec_sweep(void)
 {
     if (spec_locked) {
@@ -1993,15 +2013,15 @@ static void spec_sweep(void)
          * so audio is continuous. Unlock only when the signal drops. */
         delay_ms(5);
         if (spec_shade(rf_rssi()) >= SPEC_LOCK_SHADE) {
-            spec_draw();             /* header shows HOLD; waterfall frozen */
+            spec_draw_header();      /* no waterfall redraw while locked */
             return;
         }
         spec_locked = 0;             /* signal gone: resume sweeping */
     }
     for (uint8_t c = 0; c < SPEC_COLS; c++) {
         uint32_t hz = spec_freq_for_col(&spec_state, c);
-        rf_rx_fast(hz);
-        delay_ms(2);                 /* PLL + RSSI settle before reading */
+        rf_rx_freq_only(hz);         /* freq regs only: no audio/power reset */
+        delay_ms(6);                 /* PLL + RSSI settle before reading */
         spec_levels[c] = spec_shade(rf_rssi());
         if (spec_levels[c] >= SPEC_LOCK_SHADE) {
             spec_locked = 1;         /* stop sweeping: hold this signal */
@@ -2052,6 +2072,7 @@ static void spec_open_ui(bool tx)
     (void)tx;
     spec_saved_hz = vfo_hz;
     spec_locked = 0;
+    rf_rx_fast(vfo_hz);              /* full config once; sweep is freq-only */
     spec_init(&spec_state, vfo_hz, spec_min_hz());
     memset(spec_hist, 0, sizeof spec_hist);
     memset(spec_peaks, 0, sizeof spec_peaks);
