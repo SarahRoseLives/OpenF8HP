@@ -75,7 +75,7 @@ menu. Rows:
 
 ## Channel list (`*`)
 
-- **`*`** from the idle screen opens the list of all 115 programmed
+- **`#`** from the idle screen opens the list of all 115 programmed
   channels (codeplug order). The previewed channel is tuned live.
 - **↑ / ↓** browse (hold to repeat). **Digits** punch in a channel
   number (shown as `CH> nnn`); `#` / **MENU** jumps to that codeplug
@@ -86,6 +86,18 @@ menu. Rows:
   affects the next scan).
 - **SK2** nudges the highlighted channel's frequency by the current
   step (session only — the stored channel is not changed).
+
+## Spectrum / waterfall (`*`)
+
+- **`*`** from the idle screen opens the spectrum screen: 80 columns
+  (25 kHz / 250 kHz / 2.5 MHz bins) swept with the fast tune path,
+  RSSI shaded into a 16-colour waterfall (newest row at top, 52 rows).
+- **↑ / ↓** move the centre by span/8 (clamped: 100 MHz floor, or
+  30 MHz with RX EXT on; max 999.999 MHz).
+- **SK1** cycles span 2 MHz → 20 MHz → 200 MHz.
+- **SK2** centres on the strongest column of the last sweep.
+- **EXIT** or **`*`** exits and restores the original frequency.
+  **PTT** exits too (receive-only).
 
 ## DTMF transmit
 

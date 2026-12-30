@@ -26,6 +26,7 @@
 #include "fmtx.h"
 #include "dualwatch.h"
 #include "zone_edit.h"
+#include "spectrum.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -1947,6 +1948,93 @@ static void chanlist_open_ui(bool tx)
     chanlist_preview();
 }
 
+/* ---- Spectrum / waterfall (80 cols, rf_rx_fast + RSSI) ---- */
+static uint8_t spec_active;
+static SpecState spec_state;
+static uint8_t spec_hist[SPEC_ROWS][SPEC_COLS];
+static uint8_t spec_peaks[SPEC_COLS];
+static uint8_t spec_levels[SPEC_COLS];
+static uint32_t spec_saved_hz;
+
+static uint32_t spec_min_hz(void) { return rx_ext ? 30000000u : 100000000u; }
+
+static void spec_draw(void)
+{
+    char f[9];
+    format_hz(f, spec_state.center_hz);
+    lcd_fill_rect(0, 0, LCD_W, 16, COL_BG);
+    lcd_text1(42, 4, "SPECTRUM", COL_BLUE, COL_BG);
+    lcd_text1(6, 4, f, COL_WHITE, COL_BG);
+    const char *span = spec_state.span == SPEC_SPAN_2M ? "2M"
+                     : spec_state.span == SPEC_SPAN_20M ? "20M" : "200M";
+    lcd_text1(120, 4, span, COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 105, 148, 9, COL_BG);
+    lcd_text1(6, 105, "UP/DN CENTRE SK1 SPAN SK2 PEAK", COL_GRAY, COL_BG);
+    lcd_text1(6, 116, "EXIT=BACK", COL_GRAY, COL_BG);
+    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
+    lcd_cmd(0x2C);
+    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
+        for (uint8_t c = 0; c < SPEC_COLS; c++) {
+            uint16_t col = spec_color(spec_hist[r][c]);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+        }
+    }
+}
+
+static void spec_sweep(void)
+{
+    for (uint8_t c = 0; c < SPEC_COLS; c++) {
+        rf_rx_fast(spec_freq_for_col(&spec_state, c));
+        spec_levels[c] = spec_shade(rf_rssi());
+    }
+    spec_peak_update(spec_peaks, spec_levels);
+    spec_peak_decay(spec_peaks);
+    for (int r = SPEC_ROWS - 1; r > 0; r--)
+        memcpy(spec_hist[r], spec_hist[r - 1], SPEC_COLS);
+    memcpy(spec_hist[0], spec_levels, SPEC_COLS);
+    spec_draw();
+}
+
+static void spec_close(void)
+{
+    spec_active = 0;
+    vfo_hz = spec_saved_hz;
+    rf_rx(vfo_hz);
+    draw_command(false, rf_rssi());
+}
+
+static void spec_key(uint8_t key)
+{
+    uint32_t step = spec_span_hz(spec_state.span) / 8u;
+    if (key == 0x12) {                       /* Up: centre +span/8 */
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz + step, spec_state.span, spec_min_hz());
+    } else if (key == 0x13) {                /* Down: centre -span/8 */
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz - step, spec_state.span, spec_min_hz());
+    } else if (key == 0x01) {                /* SK1: cycle span */
+        spec_state.span = (SpecSpan)((spec_state.span + 1) % SPEC_SPAN_COUNT);
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz, spec_state.span, spec_min_hz());
+    } else if (key == 0x00) {                /* SK2: centre on strongest */
+        uint8_t c = spec_strongest_col(spec_levels);
+        if (c != 0xFF) spec_state.center_hz = spec_freq_for_col(&spec_state, c);
+    } else if (key == 0x14 || key == 0x0D) { /* EXIT / *: back */
+        spec_close();
+        return;
+    }
+    spec_draw();
+}
+
+static void spec_open_ui(bool tx)
+{
+    (void)tx;
+    spec_saved_hz = vfo_hz;
+    spec_init(&spec_state, vfo_hz, spec_min_hz());
+    memset(spec_hist, 0, sizeof spec_hist);
+    memset(spec_peaks, 0, sizeof spec_peaks);
+    spec_active = 1;
+    spec_draw();
+}
+
 static void key_beep(void)
 {
     rf_write_reg(0x70, 0x8000u | (60u << 8));   /* tone1 on, gain 60 */
@@ -1978,6 +2066,10 @@ static void handle_key(uint8_t key, bool tx)
     }
     if (chanlist_active) {
         chanlist_key(key, tx);
+        return;
+    }
+    if (spec_active) {
+        spec_key(key);
         return;
     }
 
@@ -2052,7 +2144,9 @@ static void handle_key(uint8_t key, bool tx)
         lcd_fill_rect(6, 16, 120, 9, COL_BG);
         lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
         lcd_text1(42, 16, "#=SEND EXIT=CANCEL", COL_GRAY, COL_BG);
-    } else if (key == 0x0D) {           /* *: channel list */
+    } else if (key == 0x0D) {           /* *: spectrum */
+        spec_open_ui(tx);
+    } else if (key == 0x0F) {           /* #: channel list */
         chanlist_open_ui(tx);
     } else if (key == 0x01) {           /* SK1: assigned function */
         if (sk1_assign == 1) {          /* BEEP toggle */
@@ -2948,7 +3042,11 @@ void main(void)
             }
         }
 
-        if (dw_state.enabled && !ptt_stable && !menu_active && !scan_state.active && !chanlist_active) {
+        if (spec_active && !ptt_stable && !menu_active) {
+            spec_sweep();
+        }
+
+        if (dw_state.enabled && !ptt_stable && !menu_active && !scan_state.active && !chanlist_active && !spec_active) {
             if (++dw_state.ticks >= DW_HOLD_TICKS) {
                 dw_state.ticks = 0;
                 vfo_active ^= 1u;
@@ -2975,6 +3073,8 @@ void main(void)
                     GPIO_BRR(GPIOC) = (1u << 14);   /* speaker amp off */
                     if (scan_state.active) {
                         scan_stop_ui();             /* PTT: RX-only, stop scan */
+                    } else if (spec_active) {
+                        spec_close();               /* PTT: RX-only, restore */
                     } else {
                         rf_tx(vfo_hz);
                     }
@@ -3022,7 +3122,7 @@ void main(void)
         }
         delay_ms(10);
 
-        if (!ptt_stable && !menu_active && !chanlist_active && ++tick % 10 == 0) {
+        if (!ptt_stable && !menu_active && !chanlist_active && !spec_active && ++tick % 10 == 0) {
             uint16_t rssi = rf_rssi();
             squelch_update(rssi);
             if (tick % 50 == 0) {
