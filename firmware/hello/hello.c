@@ -1960,6 +1960,17 @@ static uint32_t spec_min_hz(void) { return rx_ext ? 30000000u : 100000000u; }
 
 static void spec_draw(void)
 {
+    /* Waterfall first, then header/footer on top (the window covers
+     * y 16..119, which would otherwise erase the footer). */
+    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
+    lcd_cmd(0x2C);
+    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
+        for (uint8_t c = 0; c < SPEC_COLS; c++) {
+            uint16_t col = spec_color(spec_hist[r][c]);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+        }
+    }
     char f[9];
     format_hz(f, spec_state.center_hz);
     lcd_fill_rect(0, 0, LCD_W, 16, COL_BG);
@@ -1971,21 +1982,13 @@ static void spec_draw(void)
     lcd_fill_rect(6, 105, 148, 9, COL_BG);
     lcd_text1(6, 105, "UP/DN CENTRE SK1 SPAN SK2 PEAK", COL_GRAY, COL_BG);
     lcd_text1(6, 116, "EXIT=BACK", COL_GRAY, COL_BG);
-    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
-    lcd_cmd(0x2C);
-    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
-        for (uint8_t c = 0; c < SPEC_COLS; c++) {
-            uint16_t col = spec_color(spec_hist[r][c]);
-            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
-            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
-        }
-    }
 }
 
 static void spec_sweep(void)
 {
     for (uint8_t c = 0; c < SPEC_COLS; c++) {
         rf_rx_fast(spec_freq_for_col(&spec_state, c));
+        delay_ms(2);                 /* PLL + RSSI settle before reading */
         spec_levels[c] = spec_shade(rf_rssi());
     }
     spec_peak_update(spec_peaks, spec_levels);
@@ -2032,7 +2035,7 @@ static void spec_open_ui(bool tx)
     memset(spec_hist, 0, sizeof spec_hist);
     memset(spec_peaks, 0, sizeof spec_peaks);
     spec_active = 1;
-    spec_draw();
+    spec_sweep();                    /* fill the first row immediately */
 }
 
 static void key_beep(void)
