@@ -13,6 +13,20 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "splash.h"
+#include "scanner.h"
+#include "zone_data.h"
+#include "dtmf.h"
+#include "chanlist.h"
+#include "chan_data.h"
+#include "beep.h"
+#include "battery.h"
+#include "trim.h"
+#include "vox.h"
+#include "rxext.h"
+#include "fmtx.h"
+#include "dualwatch.h"
+#include "zone_edit.h"
+#include "spectrum.h"
 
 extern const uint8_t stub_blob[];
 extern const uint32_t stub_blob_len;
@@ -62,7 +76,7 @@ extern const uint32_t stub_blob_len;
 #define FLASH_ADDR REG(FLASH_REG_BASE + 0x14u)
 #define SETTINGS_ADDR 0x0801F000u
 #define SETTINGS_MAGIC 0x4F463848u
-#define SETTINGS_VERSION 1u
+#define SETTINGS_VERSION 3u
 #define TNC_HZ 145100000u
 #define TMR3_BASE 0x40000400u
 #define TMR3_CTRL1 REG(TMR3_BASE + 0x00u)
@@ -106,6 +120,14 @@ static uint32_t vfo_a_hz = 446000000u;
 static uint32_t vfo_b_hz = 145100000u;
 static uint8_t vfo_active;
 static uint8_t freq_entry;
+static uint8_t dtmf_entry;
+static uint8_t dtmf_sending;
+static uint8_t dtmf_idx;
+static uint8_t dtmf_phase;
+static void dtmf_send(void);
+static void dtmf_tick(void);
+static char dtmf_buf[12];
+static uint8_t dtmf_len;
 static uint8_t freq_digits[6];
 static uint8_t freq_len;
 static uint8_t menu_active;
@@ -113,7 +135,19 @@ static uint8_t menu_screen;
 static uint8_t menu_index;
 static uint8_t menu_latch;
 static uint8_t menu_lock;
+static uint8_t chanlist_active;
+static uint8_t chan_skips[115];
+static int32_t chan_edit[115];
+static DualWatchState dw_state;
+static ChanListState chanlist_state;
+static uint32_t chanlist_saved_hz;
+static uint8_t chanlist_repeat;
+static uint8_t chanlist_num[3];
+static uint8_t chanlist_num_len;
 static uint8_t sq_level = 3;
+static ScanState scan_state;
+static uint16_t scan_draw_pos = 0xFFFF;
+static uint8_t scan_draw_held = 0xFF;
 static uint8_t step_index = 2;
 static const uint16_t step_hz[5] = {5000, 10000, 12500, 25000, 50000};
 static const char *const step_names[5] = {"5.0", "10.0", "12.5", "25.0", "50.0"};
@@ -134,6 +168,14 @@ static void tnc_background_poll(void);
 static void backlight_activity(void);
 static uint8_t ctcss_index;
 static uint8_t ctcss_edit;
+static int32_t trim_ppm;
+static uint8_t sk1_assign;       /* 0=PA, 1=BEEP, 2=SCAN */
+static uint8_t beep_enabled = 1;
+static uint8_t vox_enabled;
+static uint8_t rx_ext;
+static uint8_t fmtx_tones = 1;
+static VoxState vox_state;
+static int32_t trim_edit;
 
 /* 0 = off; indexes follow the radio's standard CTCSS table. */
 static const uint16_t ctcss_tenths[51] = {
@@ -1074,12 +1116,16 @@ static uint16_t rf_read_reg(uint8_t addr)
     return v;
 }
 
+/* Detected RF chip: 0x4819 = FD6818 (NRF, BK4819-compatible),
+ * 0x4829 = FD6818B (NRFB, BK4829-compatible). Set at boot before rf_init. */
+static uint16_t rf_chip_id = 0;
+
 static void rf_init(uint16_t id)
 {
     static const struct {
         uint8_t r;
         uint16_t v;
-    } seq[] = {
+    } seq_nrf[] = {
         {0x00, 0x8000}, {0x00, 0x0000}, {0x37, 0x1D0F},
         {0x13, 0x03BE}, {0x12, 0x037B}, {0x11, 0x027B}, {0x10, 0x007A},
         {0x14, 0x0019}, {0x49, 0x2A38}, {0x7B, 0x8420}, {0x19, 0x1041},
@@ -1089,12 +1135,50 @@ static void rf_init(uint16_t id)
         {0x1F, 0x5454}, {0x3E, 0xA037}, {0x77, 0x88EF}, {0x4F, 0x3732},
         {0x26, 0x13A0},
     };
-    for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+    /* FD6818B (NRFB): extracted from the stock vendor V0.53 NRFB image
+     * (init fn at 0x0800E774). Distinct from the NRF table: BK4829-style
+     * AGC, power-up 0x9D1F, 0x1C/0x1D written (RX measurement chain),
+     * 0x4D/0x4E squelch RSSI thresholds, DTMF coefficient table. */
+    static const struct {
+        uint8_t r;
+        uint16_t v;
+    } seq_nrfb[] = {
+        {0x00, 0x8000}, {0x00, 0x0000}, {0x37, 0x9D1F},
+        {0x10, 0x0318}, {0x11, 0x033A}, {0x12, 0x03DB}, {0x13, 0x03DE},
+        {0x14, 0x0210}, {0x49, 0x2A32}, {0x7B, 0x73DC},
+        {0x17, 0x7829}, {0x1C, 0x0422}, {0x1D, 0x2AAB}, {0x1E, 0x4C58},
+        {0x1F, 0x1657}, {0x3E, 0x94C6}, {0x73, 0x6681}, {0x77, 0x88EF},
+        {0x28, 0x0B40}, {0x29, 0xAA00}, {0x2A, 0x6600}, {0x2C, 0x0022},
+        {0x2F, 0x9890}, {0x53, 0x2028}, {0x7E, 0x303E}, {0x19, 0x1041},
+        {0x3A, 0x9A7C}, {0x46, 0x6050}, {0x4D, 0xA015}, {0x4E, 0x5C10},
+        {0x4F, 0x2A28}, {0x4C, 0xE520}, {0x25, 0x6DBA},
+        {0x7D, 0xE912}, {0x48, 0xB3FF},
+        /* DTMF Goertzel coefficient table (reg 0x09) */
+        {0x09, 0x006F}, {0x09, 0x106B}, {0x09, 0x2067}, {0x09, 0x3062},
+        {0x09, 0x4050}, {0x09, 0x5047}, {0x09, 0x603A}, {0x09, 0x702C},
+        {0x09, 0x8041}, {0x09, 0x9037}, {0x09, 0xA025}, {0x09, 0xB017},
+        {0x09, 0xC0E4}, {0x09, 0xD0CB}, {0x09, 0xE0B5}, {0x09, 0xF09F},
+        {0x74, 0xFEF0}, {0x44, 0x8D8F}, {0x45, 0x3359},
+    };
+    const struct {
+        uint8_t r;
+        uint16_t v;
+    } *seq;
+    unsigned n;
+    if (id == 0x4829) {
+        seq = seq_nrfb;
+        n = sizeof(seq_nrfb) / sizeof(seq_nrfb[0]);
+    } else {
+        seq = seq_nrf;
+        n = sizeof(seq_nrf) / sizeof(seq_nrf[0]);
+    }
+    for (unsigned i = 0; i < n; i++) {
         rf_write_reg(seq[i].r, seq[i].v);
     }
     if (id == 0x4819 || id == 0x4829) {
         uint16_t v = rf_read_reg(0x40);
-        rf_write_reg(0x40, (v & 0xF000) | 0x04E0);
+        /* deviation low nibble: NRF 0x4E0, NRFB 0x50A (vendor) */
+        rf_write_reg(0x40, (v & 0xF000) | (id == 0x4829 ? 0x050A : 0x04E0));
         v = rf_read_reg(0x31);
         rf_write_reg(0x31, v & ~0x0002);
     }
@@ -1214,6 +1298,7 @@ void TMR3_GLOBAL_IRQHandler(void)
 
 static void rf_rx(uint32_t hz)
 {
+    hz = trim_hz(hz, trim_ppm);
     if (hz < 300000000u) {
         rf_gpio(0x20, 1);              /* VHF RX front-end: GPIO5 on */
         rf_gpio(0x40, 0);              /* GPIO6 off */
@@ -1221,10 +1306,16 @@ static void rf_rx(uint32_t hz)
         rf_gpio(0x8, 0);
         rf_gpio(0x4, 0);
     }
-    rf_write_reg(0x37, 0x1F0F);
+    /* Power: NRF 0x1F0F; NRFB 0x9F1F (vendor runtime RX value, bit 9).
+     * 0x1A (crystal word) and 0x40 (deviation) are NRF-era writes that the
+     * NRFB vendor firmware never makes — skipping them keeps the chip on its
+     * factory defaults there. */
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9F1F : 0x1F0F);
     rf_write_reg(0x30, 0x0000);
-    rf_write_reg(0x1A, 0x1F80);        /* band word, >=74 MHz */
-    rf_write_reg(0x40, 0x3AF0);
+    if (rf_chip_id != 0x4829) {
+        rf_write_reg(0x1A, 0x1F80);    /* band word, >=74 MHz (NRF only) */
+        rf_write_reg(0x40, 0x3AF0);    /* FM deviation (NRF only) */
+    }
     rf_set_freq(hz);
     rf_write_reg(0x43, 0x3028);
     rf_write_reg(0x30, 0xBFF1);
@@ -1232,6 +1323,43 @@ static void rf_rx(uint32_t hz)
     rf_write_reg(0x48, 0x83FF);        /* max volume for test */
     squelch_apply();
     ctcss_apply();
+}
+
+/* Fast scan tune: frequency + power only, fast bus, front-end switched
+ * only on VHF/UHF crossing. Assumes rf_init + first rf_rx already done. */
+static uint8_t scan_band = 0xFF;
+/* Frequency-only tune: writes only 0x38/0x39 (no 0x30/0x37/0x43/0x47/0x48
+ * power/enable/audio resets). Assumes rf_rx/rf_rx_fast already configured
+ * the chip once; avoids the per-tune audio transient. */
+static void rf_rx_freq_only(uint32_t hz)
+{
+    hz = trim_hz(hz, trim_ppm);
+    uint8_t band = hz < 300000000u ? 1 : 0;
+    if (band != scan_band) {
+        scan_band = band;
+        if (band) { rf_gpio(0x20, 1); rf_gpio(0x40, 0); }
+        else { rf_gpio(0x8, 0); rf_gpio(0x4, 0); }
+    }
+    rf_write_reg_fast(0x38, (uint16_t)((hz / 10) & 0xFFFF));
+    rf_write_reg_fast(0x39, (uint16_t)((hz / 10) >> 16));
+}
+static void rf_rx_fast(uint32_t hz)
+{
+    hz = trim_hz(hz, trim_ppm);
+    uint8_t band = hz < 300000000u ? 1 : 0;
+    if (band != scan_band) {
+        scan_band = band;
+        if (band) { rf_gpio(0x20, 1); rf_gpio(0x40, 0); }
+        else { rf_gpio(0x8, 0); rf_gpio(0x4, 0); }
+    }
+    rf_write_reg_fast(0x37, rf_chip_id == 0x4829 ? 0x9F1F : 0x1F0F);
+    rf_write_reg_fast(0x30, 0x0000);
+    rf_write_reg_fast(0x38, (uint16_t)((hz / 10) & 0xFFFF));
+    rf_write_reg_fast(0x39, (uint16_t)((hz / 10) >> 16));
+    rf_write_reg_fast(0x43, 0x3028);
+    rf_write_reg_fast(0x30, 0xBFF1);
+    rf_write_reg_fast(0x47, 0x6140);
+    rf_write_reg_fast(0x48, 0x83FF);
 }
 
 static uint16_t tx_prefix = 0x0004;
@@ -1269,7 +1397,7 @@ static int key_digit(uint8_t key)
 
 static void vfo_set(uint32_t hz, bool tx)
 {
-    if (hz < 100000000u || hz > 999999000u) {
+    if (!rxext_in_range(hz, rx_ext)) {
         uart_puts("range=100-999\r\n");
         return;
     }
@@ -1303,9 +1431,10 @@ static void vfo_switch(bool tx)
     print_vfo();
 }
 
-static const char *const menu_names[9] = {
+static const char *const menu_names[15] = {
     "FREQUENCY", "POWER", "SQUELCH", "CTCSS", "STEP",
-    "BACKLIGHT", "KISS TNC", "ABOUT", "EXIT"
+    "BACKLIGHT", "KISS TNC", "TRIM", "SK1 KEY", "BEEP",
+    "VOX", "RX EXT", "FM TX TONES", "DUAL WATCH", "EXIT"
 };
 
 static void menu_value(uint8_t i, char *value)
@@ -1346,7 +1475,26 @@ static void menu_value(uint8_t i, char *value)
         value[1] = tnc_enabled ? 'N' : 'F';
         value[2] = tnc_enabled ? 0 : 'F';
     } else if (i == 7) {
-        value[0] = 'I'; value[1] = 'N'; value[2] = 'F'; value[3] = 'O'; value[4] = 0;
+        /* TRIM: sign + ppm */
+        int32_t p = trim_ppm;
+        value[0] = p < 0 ? '-' : '+';
+        uint32_t a = p < 0 ? (uint32_t)-p : (uint32_t)p;
+        value[1] = (char)('0' + (a / 10u) % 10u);
+        value[2] = (char)('0' + a % 10u);
+        value[3] = 'p'; value[4] = 'p'; value[5] = 'm'; value[6] = 0;
+    } else if (i == 8) {
+        const char *p = sk1_assign == 1 ? "BEEP" : sk1_assign == 2 ? "SCAN" : "PA";
+        for (uint8_t n = 0; p[n] && n < 8; n++) value[n] = p[n];
+    } else if (i == 9) {
+        value[0] = beep_enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 10) {
+        value[0] = vox_enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 11) {
+        value[0] = rx_ext ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 12) {
+        value[0] = fmtx_tones ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
+    } else if (i == 13) {
+        value[0] = dw_state.enabled ? 'O' : 'F'; value[1] = 'F'; value[2] = 'F'; value[3] = 0;
     } else {
         value[0] = 'C'; value[1] = 'L'; value[2] = 'O';
         value[3] = 'S'; value[4] = 'E'; value[5] = 0;
@@ -1355,11 +1503,11 @@ static void menu_value(uint8_t i, char *value)
 
 static void draw_menu_row(uint8_t i, bool selected)
 {
-    uint16_t y = (uint16_t)(32 + i * 9);
+    uint16_t y = (uint16_t)(28 + i * 7);
     uint16_t bg = selected ? COL_DKGRAY : COL_BG;
     uint16_t fg = selected ? COL_WHITE : COL_GRAY;
     char value[9];
-    lcd_fill_rect(6, (uint16_t)(y - 1), 148, 9, bg);
+    lcd_fill_rect(6, (uint16_t)(y - 1), 148, 7, bg);
     lcd_text1(10, y, menu_names[i], fg, bg);
     menu_value(i, value);
     lcd_text1(104, y, value, fg, bg);
@@ -1372,12 +1520,11 @@ static void draw_menu(bool tx)
     lcd_fill_rect(0, 0, 2, LCD_H, COL_BLUE);
     lcd_text(6, 4, "MENU", COL_WHITE, COL_BG);
     lcd_text1(6, 20, "SERVICE SETTINGS", COL_GRAY, COL_BG);
-    lcd_fill_rect(6, 30, 148, 1, COL_GRAY);
-    for (uint8_t i = 0; i < 9; i++) {
+    lcd_fill_rect(6, 28, 148, 1, COL_GRAY);
+    for (uint8_t i = 0; i < 15; i++) {
         draw_menu_row(i, i == menu_index);
     }
-    lcd_fill_rect(6, 112, 148, 1, COL_GRAY);
-    lcd_text1(6, 118, "UP/DOWN MENU=OK EXIT=BACK", COL_GRAY, COL_BG);
+    /* 14 rows fill the screen; no footer. */
 }
 
 static void draw_about(void)
@@ -1429,6 +1576,26 @@ static void draw_ctcss(void)
     lcd_text1(6, 116, "MENU=SET EXIT=BACK", COL_GRAY, COL_BG);
 }
 
+static void draw_trim(void)
+{
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_fill_rect(0, 0, 2, LCD_H, COL_BLUE);
+    lcd_text(6, 4, "TRIM", COL_WHITE, COL_BG);
+    lcd_text1(6, 20, "REFERENCE TRIM PPM", COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 30, 148, 1, COL_GRAY);
+    char b[16];
+    int32_t p = trim_edit;
+    b[0] = p < 0 ? '-' : '+';
+    uint32_t a = p < 0 ? (uint32_t)-p : (uint32_t)p;
+    b[1] = (char)('0' + (a / 10u) % 10u);
+    b[2] = (char)('0' + a % 10u);
+    b[3] = 'p'; b[4] = 'p'; b[5] = 'm'; b[6] = 0;
+    lcd_text1(6, 48, b, COL_WHITE, COL_BG);
+    lcd_text1(6, 92, "UP/DOWN ADJUST", COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 108, 148, 1, COL_GRAY);
+    lcd_text1(6, 116, "MENU=SET EXIT=BACK", COL_GRAY, COL_BG);
+}
+
 static void menu_open(bool tx)
 {
     menu_active = 1;
@@ -1471,6 +1638,25 @@ static void menu_key(uint8_t key, bool tx)
         }
         return;
     }
+    if (menu_screen == 3) { /* TRIM edit */
+        if (key == 0x12) {
+            trim_edit = trim_clamp(trim_edit + TRIM_STEP_PPM);
+            draw_trim();
+        } else if (key == 0x13) {
+            trim_edit = trim_clamp(trim_edit - TRIM_STEP_PPM);
+            draw_trim();
+        } else if (key == 0x11) {
+            trim_ppm = trim_edit;
+            rf_rx(vfo_hz);
+            settings_mark_dirty();
+            menu_screen = 0;
+            draw_menu(tx);
+        } else if (key == 0x14) {
+            menu_screen = 0;
+            draw_menu(tx);
+        }
+        return;
+    }
 
     if (key == 0x12) {
         if (menu_index > 0) {
@@ -1479,7 +1665,7 @@ static void menu_key(uint8_t key, bool tx)
             draw_menu_row(menu_index, true);
         }
     } else if (key == 0x13) {
-        if (menu_index < 8) {
+        if (menu_index < 14) {
             uint8_t old = menu_index++;
             draw_menu_row(old, false);
             draw_menu_row(menu_index, true);
@@ -1522,8 +1708,35 @@ static void menu_key(uint8_t key, bool tx)
             menu_screen = 0;
             draw_command(false, rf_rssi());
         } else if (menu_index == 7) {
-            menu_screen = 1;
-            draw_about();
+            trim_edit = trim_ppm;
+            menu_screen = 3;
+            draw_trim();
+        } else if (menu_index == 8) {
+            sk1_assign = (sk1_assign + 1) % 3;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 9) {
+            beep_enabled = beep_enabled ? 0 : 1;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 10) {
+            vox_enabled = vox_enabled ? 0 : 1;
+            vox_state.active = 0;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 11) {
+            rx_ext = rx_ext ? 0 : 1;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 12) {
+            fmtx_tones = fmtx_tones ? 0 : 1;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
+        } else if (menu_index == 13) {
+            dw_state.enabled = dw_state.enabled ? false : true;
+            dw_state.ticks = 0;
+            settings_mark_dirty();
+            draw_menu_row(menu_index, true);
         } else {
             menu_active = 0;
             draw_command(tx, rf_rssi());
@@ -1534,6 +1747,347 @@ static void menu_key(uint8_t key, bool tx)
     }
 }
 
+/* ---- Scanner UI (zones from gen_zone.py; SK2 cycles zone) ---- */
+static uint16_t scan_zone_idx;
+static void draw_scan(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    char f[9];
+    format_hz(f, c->hz);
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
+    lcd_text1(42, 4, "SCAN", COL_BLUE, COL_BG);
+    lcd_text1(6, 4, zones[scan_zone_idx].name, COL_BLUE, COL_BG);
+    if (scan_state.held) lcd_text1(96, 4, "HOLD", COL_BLUE, COL_BG);
+    draw_signal(112, 2, rf_rssi());
+    battery_drawn_pct = 255;
+    draw_battery_status();
+    lcd_text1(6, 16, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, f, COL_WHITE, COL_BG);
+    lcd_text1(6, 105, "SK1=SKIP EXIT=STOP", COL_GRAY, COL_BG);
+    rssi_drawn = rf_rssi();
+    lcd_rssi_text(104, 96, rssi_drawn);
+}
+
+static void draw_scan_light(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    char f[9];
+    format_hz(f, c->hz);
+    lcd_fill_rect(6, 16, 148, 8, COL_BG);
+    lcd_fill_rect(6, 28, 148, 8, COL_BG);
+    lcd_text1(6, 16, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, f, COL_WHITE, COL_BG);
+}
+
+static void scan_tune_pos(void)
+{
+    const ScanChannel *c = &scan_state.ch[scan_state.pos];
+    vfo_hz = c->hz;
+    rf_rx_fast(c->hz);
+    if (scan_draw_pos != scan_state.pos || scan_draw_held != scan_state.held) {
+        scan_draw_pos = scan_state.pos;
+        scan_draw_held = scan_state.held;
+        draw_scan_light();
+    }
+}
+
+static void scan_stop_ui(void)
+{
+    if (!scan_state.active) return;
+    uint16_t r = scan_stop(&scan_state);
+    scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
+    vfo_hz = scan_state.ch[r].hz;
+    rf_rx(vfo_hz);
+    draw_command(false, rf_rssi());
+}
+
+static void scan_start_ui(bool tx)
+{
+    (void)tx;
+    const Zone *z = &zones[scan_zone_idx];
+    /* Session skip flags from the channel list (ZONE_EDIT). */
+    static ScanChannel filtered[32];
+    uint16_t fn = 0;
+    for (uint16_t i = 0; i < z->n; i++) {
+        uint8_t skipped = 0;
+        for (uint16_t j = 0; j < CHAN_COUNT; j++) {
+            if (chan_skips[j] && chan_entries[j].hz == z->ch[i].hz) { skipped = 1; break; }
+        }
+        if (!skipped && fn < 32) filtered[fn++] = z->ch[i];
+    }
+    uint16_t start = 0;
+    for (uint16_t i = 0; i < fn; i++) {
+        if (filtered[i].hz == vfo_hz) { start = i; break; }
+    }
+    if (!scan_start(&scan_state, filtered, fn, start)) {
+        uart_puts("scan: no usable channel\r\n");
+        return;
+    }
+    scan_band = 0xFF;               /* force front-end switch on first tune */
+    scan_draw_pos = 0xFFFF; scan_draw_held = 0xFF;
+    rf_rx(scan_state.ch[scan_state.pos].hz);
+    draw_scan();
+    scan_tune_pos();
+}
+
+static void scan_key(uint8_t key)
+{
+    if (key == 0x14 || key == 0x10 || key == 0x08) { /* Exit/Band/V/M: stop */
+        scan_stop_ui();
+    } else if (key == 0x01) {                  /* SK1: temp skip current */
+        if (scan_skip(&scan_state)) scan_tune_pos();
+        else scan_stop_ui();
+    } else if (key == 0x00) {                  /* SK2: next zone, restart */
+        scan_zone_idx = (uint16_t)((scan_zone_idx + 1) % ZONE_COUNT);
+        scan_stop(&scan_state);
+        scan_start_ui(false);
+    } else if (key == 0x12 || key == 0x13) {   /* Up/Down: advance */
+        if (scan_next(&scan_state)) scan_tune_pos();
+        else scan_stop_ui();
+    }
+}
+
+/* ---- Channel list UI (* opens; Up/Down preview, # selects, Exit cancels) ---- */
+static void chanlist_draw(void)
+{
+    const ChanEntry *c = chanlist_current(&chanlist_state);
+    if (!c) return;
+    char f[9];
+    uint32_t shown_hz = (uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]);
+    format_hz(f, shown_hz);
+    lcd_fill_rect(6, 4, 148, 9, COL_BG);
+    lcd_fill_rect(6, 16, 148, 9, COL_BG);
+    lcd_fill_rect(6, 28, 148, 9, COL_BG);
+    lcd_fill_rect(6, 40, 148, 9, COL_BG);
+    lcd_text1(42, 4, "CH LIST", COL_BLUE, COL_BG);
+    char posbuf[8] = "CH ";
+    uint32_t v = c->idx;
+    int n = 3;                       /* decimal, no leading zeros */
+    if (v == 0) {
+        posbuf[n++] = '0';
+    }
+    while (v) {
+        posbuf[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    /* reverse the digits in place */
+    for (int i = 3, j = n - 1; i < j; i++, j--) {
+        char t = posbuf[i]; posbuf[i] = posbuf[j]; posbuf[j] = t;
+    }
+    posbuf[n] = 0;
+    lcd_text1(6, 16, posbuf, COL_WHITE, COL_BG);
+    lcd_text1(6, 28, c->name, COL_WHITE, COL_BG);
+    lcd_text1(6, 40, f, COL_WHITE, COL_BG);
+    lcd_fill_rect(6, 52, 148, 9, COL_BG);
+    if (chanlist_num_len) {          /* pending channel number */
+        lcd_text1(6, 52, "CH>", COL_BLUE, COL_BG);
+        for (uint8_t i = 0; i < chanlist_num_len; i++) {
+            lcd_char1((uint16_t)(24 + i * 6), 52,
+                      (char)('0' + chanlist_num[i]), COL_WHITE, COL_BG);
+        }
+    }
+    lcd_text1(6, 105, "UP/DN BROWSE #=SELECT EXIT=CANCEL", COL_GRAY, COL_BG);
+}
+
+static void chanlist_preview(void)
+{
+    const ChanEntry *c = chanlist_current(&chanlist_state);
+    if (!c) return;
+    vfo_hz = (uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]);
+    rf_rx_fast(vfo_hz);          /* fast bus, front-end only on band change */
+    chanlist_draw();
+}
+
+static void chanlist_key(uint8_t key, bool tx)
+{
+    int d = key_digit(key);
+    if (d >= 0) {                /* digit: punch in a channel number */
+        if (chanlist_num_len < 3) {
+            chanlist_num[chanlist_num_len++] = (uint8_t)d;
+        }
+        chanlist_draw();         /* show pending number, no retune */
+        return;
+    }
+    if (key == 0x00) {           /* SK2: CHANNEL_EDIT, +step (session) */
+        if (chanlist_state.pos < CHAN_COUNT) {
+            chan_edit[chanlist_state.pos] += (int32_t)step_hz[step_index];
+            chanlist_preview();
+        }
+    } else if (key == 0x01) {           /* SK1: toggle scan-skip (session) */
+        chanlist_num_len = 0;
+        (void)zone_skip_toggle(chan_skips, CHAN_COUNT, chanlist_state.pos);
+        chanlist_draw();
+    } else if (key == 0x12) {           /* Up: next */
+        chanlist_num_len = 0;
+        if (chanlist_move(&chanlist_state, 1)) chanlist_preview();
+    } else if (key == 0x13) {    /* Down: previous */
+        chanlist_num_len = 0;
+        if (chanlist_move(&chanlist_state, -1)) chanlist_preview();
+    } else if (key == 0x0F || key == 0x11) {   /* # / Menu: select */
+        if (chanlist_num_len) {  /* by punched-in number (codeplug index) */
+            uint16_t want = 0;
+            for (uint8_t i = 0; i < chanlist_num_len; i++) {
+                want = (uint16_t)(want * 10u + chanlist_num[i]);
+            }
+            chanlist_num_len = 0;
+            if (!chanlist_jump(&chanlist_state, want)) {
+                chanlist_draw(); /* no such channel: stay, clear number */
+                return;
+            }
+            chanlist_preview();
+        }
+        const ChanEntry *c = chanlist_current(&chanlist_state);
+        chanlist_active = 0;
+        if (c) vfo_set((uint32_t)((int32_t)c->hz + chan_edit[chanlist_state.pos]), tx);
+        draw_command(false, rf_rssi());        /* full redraw: vfo_set only draws the line */
+    } else if (key == 0x14) {    /* Exit: cancel, restore */
+        chanlist_active = 0;
+        chanlist_num_len = 0;
+        if (vfo_hz != chanlist_saved_hz) vfo_set(chanlist_saved_hz, tx);
+        draw_command(false, rf_rssi());        /* full redraw */
+    }
+}
+
+static void chanlist_open_ui(bool tx)
+{
+    (void)tx;
+    if (!chanlist_open(&chanlist_state, chan_entries, CHAN_COUNT, vfo_hz)) {
+        uart_puts("chanlist: empty\r\n");
+        return;
+    }
+    chanlist_saved_hz = vfo_hz;
+    chanlist_num_len = 0;
+    chanlist_active = 1;
+    scan_band = 0xFF;            /* force front-end switch on first preview */
+    lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);  /* one full clear on open */
+    chanlist_preview();
+}
+
+/* ---- Spectrum / waterfall (80 cols, rf_rx_fast + RSSI) ---- */
+static uint8_t spec_active;
+static uint8_t spec_locked;          /* dwell on a strong signal until it drops */
+static uint32_t spec_lock_hz;
+static SpecState spec_state;
+static uint8_t spec_hist[SPEC_ROWS][SPEC_COLS];
+static uint8_t spec_peaks[SPEC_COLS];
+static uint8_t spec_levels[SPEC_COLS];
+static uint32_t spec_saved_hz;
+
+static uint32_t spec_min_hz(void) { return rx_ext ? 30000000u : 100000000u; }
+
+static void spec_draw_header(void)
+{
+    char f[9];
+    format_hz(f, spec_state.center_hz);
+    lcd_fill_rect(0, 0, LCD_W, 16, COL_BG);
+    lcd_text1(42, 4, spec_locked ? "HOLD" : "SPECTRUM", COL_BLUE, COL_BG);
+    lcd_text1(6, 4, f, COL_WHITE, COL_BG);
+    const char *span = spec_state.span == SPEC_SPAN_2M ? "2M"
+                     : spec_state.span == SPEC_SPAN_20M ? "20M" : "200M";
+    lcd_text1(120, 4, span, COL_GRAY, COL_BG);
+    lcd_fill_rect(6, 105, 148, 9, COL_BG);
+    lcd_text1(6, 105, "UP/DN CENTRE SK1 SPAN SK2 PEAK", COL_GRAY, COL_BG);
+    lcd_text1(6, 116, "EXIT=BACK", COL_GRAY, COL_BG);
+}
+
+static void spec_draw(void)
+{
+    /* Waterfall first, then header/footer on top (the window covers
+     * y 16..119, which would otherwise erase the footer). */
+    lcd_window(0, 16, LCD_W - 1, 16 + SPEC_ROWS * 2 - 1);
+    lcd_cmd(0x2C);
+    for (uint8_t r = 0; r < SPEC_ROWS; r++) {
+        for (uint8_t c = 0; c < SPEC_COLS; c++) {
+            uint16_t col = spec_color(spec_hist[r][c]);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+            lcd_data((uint8_t)(col >> 8)); lcd_data((uint8_t)col);
+        }
+    }
+    spec_draw_header();
+}
+
+static void spec_sweep(void)
+{
+    if (spec_locked) {
+        /* Dwell: stay on the locked frequency (no retune, no 0x30 toggle)
+         * so audio is continuous. Unlock only when the signal drops. */
+        delay_ms(5);
+        if (spec_shade(rf_rssi()) >= SPEC_LOCK_SHADE) {
+            spec_draw_header();      /* no waterfall redraw while locked */
+            return;
+        }
+        spec_locked = 0;             /* signal gone: resume sweeping */
+    }
+    for (uint8_t c = 0; c < SPEC_COLS; c++) {
+        uint32_t hz = spec_freq_for_col(&spec_state, c);
+        rf_rx_freq_only(hz);         /* freq regs only: no audio/power reset */
+        delay_ms(6);                 /* PLL + RSSI settle before reading */
+        spec_levels[c] = spec_shade(rf_rssi());
+        if (spec_levels[c] >= SPEC_LOCK_SHADE) {
+            spec_locked = 1;         /* stop sweeping: hold this signal */
+            spec_lock_hz = hz;
+            break;
+        }
+    }
+    spec_peak_update(spec_peaks, spec_levels);
+    spec_peak_decay(spec_peaks);
+    for (int r = SPEC_ROWS - 1; r > 0; r--)
+        memcpy(spec_hist[r], spec_hist[r - 1], SPEC_COLS);
+    memcpy(spec_hist[0], spec_levels, SPEC_COLS);
+    spec_draw();
+}
+
+static void spec_close(void)
+{
+    spec_active = 0;
+    spec_locked = 0;
+    vfo_hz = spec_saved_hz;
+    rf_rx(vfo_hz);
+    draw_command(false, rf_rssi());
+}
+
+static void spec_key(uint8_t key)
+{
+    spec_locked = 0;                 /* any key: resume sweeping */
+    uint32_t step = spec_span_hz(spec_state.span) / 8u;
+    if (key == 0x12) {                       /* Up: centre +span/8 */
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz + step, spec_state.span, spec_min_hz());
+    } else if (key == 0x13) {                /* Down: centre -span/8 */
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz - step, spec_state.span, spec_min_hz());
+    } else if (key == 0x01) {                /* SK1: cycle span */
+        spec_state.span = (SpecSpan)((spec_state.span + 1) % SPEC_SPAN_COUNT);
+        spec_state.center_hz = spec_clamp_center(spec_state.center_hz, spec_state.span, spec_min_hz());
+    } else if (key == 0x00) {                /* SK2: centre on strongest */
+        uint8_t c = spec_strongest_col(spec_levels);
+        if (c != 0xFF) spec_state.center_hz = spec_freq_for_col(&spec_state, c);
+    } else if (key == 0x14 || key == 0x0D) { /* EXIT / *: back */
+        spec_close();
+        return;
+    }
+    spec_draw();
+}
+
+static void spec_open_ui(bool tx)
+{
+    (void)tx;
+    spec_saved_hz = vfo_hz;
+    spec_locked = 0;
+    rf_rx_fast(vfo_hz);              /* full config once; sweep is freq-only */
+    spec_init(&spec_state, vfo_hz, spec_min_hz());
+    memset(spec_hist, 0, sizeof spec_hist);
+    memset(spec_peaks, 0, sizeof spec_peaks);
+    spec_active = 1;
+    spec_sweep();                    /* fill the first row immediately */
+}
+
+static void key_beep(void)
+{
+    rf_write_reg(0x70, 0x8000u | (60u << 8));   /* tone1 on, gain 60 */
+    rf_write_reg(0x71, beep_tone_word());       /* 1000 Hz */
+    delay_ms(BEEP_MS);
+    rf_write_reg(0x70, 0x0000);                 /* tone1 off */
+}
+
 static void handle_key(uint8_t key, bool tx)
 {
     if (key == 0xFF) {
@@ -1541,6 +2095,9 @@ static void handle_key(uint8_t key, bool tx)
         return;
     }
     backlight_activity();
+    if (beep_enabled) {
+        key_beep();
+    }
     if (menu_active) {
         if (menu_latch || menu_lock) {
             return;
@@ -1548,8 +2105,45 @@ static void handle_key(uint8_t key, bool tx)
         menu_key(key, tx);
         return;
     }
+    if (scan_state.active) {
+        scan_key(key);
+        return;
+    }
+    if (chanlist_active) {
+        chanlist_key(key, tx);
+        return;
+    }
+    if (spec_active) {
+        spec_key(key);
+        return;
+    }
 
     int d = key_digit(key);
+    if (dtmf_entry) {
+        if (d >= 0 && dtmf_len < 12) {
+            dtmf_buf[dtmf_len++] = (char)('0' + d);
+        } else if (key == 0x0D && dtmf_len < 12) {   /* * */
+            dtmf_buf[dtmf_len++] = '*';
+        } else if (key == 0x0F && dtmf_len < 12) {   /* # */
+            dtmf_buf[dtmf_len++] = '#';
+        } else if (key == 0x0C && dtmf_len < 12) {   /* A/B -> A */
+            dtmf_buf[dtmf_len++] = 'A';
+        } else if (key == 0x14) {                    /* Exit = cancel */
+            dtmf_entry = 0;
+            draw_vfo_line();
+            return;
+        }
+        lcd_fill_rect(6, 16, 120, 9, COL_BG);
+        lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
+        for (uint8_t i = 0; i < dtmf_len; i++) {
+            lcd_char1((uint16_t)(42 + i * 6), 16, dtmf_buf[i], COL_WHITE, COL_BG);
+        }
+        if (key == 0x0F && dtmf_len > 0) {          /* # sends */
+            dtmf_entry = 0;
+            dtmf_send();
+        }
+        return;
+    }
     if (freq_entry) {
         if (d >= 0) {
             if (freq_len < 6) {
@@ -1589,10 +2183,28 @@ static void handle_key(uint8_t key, bool tx)
         freq_len = 1;
         freq_digits[0] = (uint8_t)d;
         draw_entry_start();
-    } else if (key == 0x01) {           /* SK1 cycles PA level */
-        pa_level = (uint8_t)((pa_level + 1) % 3);
-        tx_pa = pa_targets[pa_level];
-        settings_mark_dirty();
+    } else if (key == 0x00) {           /* SK2: DTMF entry */
+        dtmf_entry = 1;
+        dtmf_len = 0;
+        lcd_fill_rect(6, 16, 120, 9, COL_BG);
+        lcd_text1(6, 16, "DTMF ", COL_BLUE, COL_BG);
+        lcd_text1(42, 16, "#=SEND EXIT=CANCEL", COL_GRAY, COL_BG);
+    } else if (key == 0x0D) {           /* *: spectrum */
+        spec_open_ui(tx);
+    } else if (key == 0x0F) {           /* #: channel list */
+        chanlist_open_ui(tx);
+    } else if (key == 0x01) {           /* SK1: assigned function */
+        if (sk1_assign == 1) {          /* BEEP toggle */
+            beep_enabled = beep_enabled ? 0 : 1;
+            settings_mark_dirty();
+        } else if (sk1_assign == 2) {   /* SCAN start/stop */
+            if (scan_state.active) scan_stop_ui();
+            else scan_start_ui(tx);
+        } else {                        /* PA cycle (default) */
+            pa_level = (uint8_t)((pa_level + 1) % 3);
+            tx_pa = pa_targets[pa_level];
+            settings_mark_dirty();
+        }
         draw_command(tx, rf_rssi());
     } else if (key == 0x0C) {           /* A/B: switch VFO */
         vfo_switch(tx);
@@ -1608,14 +2220,18 @@ static void handle_key(uint8_t key, bool tx)
         }
     } else if (key == 0x11) {           /* Menu */
         menu_open(tx);
+    } else if (key == 0x08 || key == 0x10) {  /* V/M (Band if fitted): scan */
+        scan_start_ui(tx);
     }
 }
 
 static void rf_tx(uint32_t hz)
 {
+    hz = trim_hz(hz, trim_ppm);
     rf_write_reg(0x47, tx_afout);
     rf_write_reg(0x48, tx_48);
-    rf_write_reg(0x37, 0x1D0F);
+    /* Power: NRF 0x1D0F; NRFB 0x9D1F (vendor TX/runtime power-up value) */
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
     rf_write_reg(0x30, 0x0000);
     rf_write_reg(0x1A, 0x1F80);
     rf_set_freq(hz);
@@ -1661,12 +2277,17 @@ static void rf_tx(uint32_t hz)
     rf_write_reg(0x7D, tx_mic);
     rf_write_reg(0x30, 0xC1FE);        /* TX on */
 #endif
+    if (fmtx_tones) {                  /* 1750 Hz burst on key-down */
+        rf_write_reg(0x70, 0x8000u | (60u << 8));
+        rf_write_reg(0x71, fmtx_burst_word());
+        rf_write_reg(0x72, fmtx_burst_word());
+    }
 }
 
 static void rf_tx_tone(uint32_t hz)
 {
     rf_write_reg(0x47, 0x6040);        /* AF out muted */
-    rf_write_reg(0x37, 0x1D0F);
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
     rf_write_reg(0x30, 0x0000);
     rf_write_reg(0x1A, 0x1F80);
     rf_set_freq(hz);
@@ -1687,6 +2308,74 @@ static void rf_tx_tone(uint32_t hz)
     rf_write_reg(0x70, 0x8000 | (60 << 8)); /* Tone1, gain 60 */
     rf_write_reg(0x71, 10324);         /* 1 kHz */
     rf_write_reg(0x30, 0xC3FA);        /* TX tone state */
+}
+
+/* Non-blocking DTMF: dtmf_send() keys TX once, dtmf_tick() (called once
+ * per ~10 ms main-loop pass) alternates row/column on reg 0x71, 10 ticks
+ * per digit (~100 ms), 4 ticks gap. PTT/keys stay live during send. */
+static void dtmf_send(void)
+{
+    if (!dtmf_len || dtmf_sending) {
+        return;
+    }
+    uint32_t h = vfo_hz;
+    uart_puts("dtmf send\r\n");
+    rf_write_reg(0x47, 0x6040);
+    rf_write_reg(0x37, rf_chip_id == 0x4829 ? 0x9D1F : 0x1D0F);
+    rf_write_reg(0x30, 0x0000);
+    rf_write_reg(0x1A, 0x1F80);
+    rf_set_freq(h);
+    rf_write_reg(0x30, 0x0004);
+    if (h < 300000000u) {
+        rf_gpio(0x8, 1);
+        rf_gpio(0x10, 0);
+    } else {
+        rf_gpio(0x8, 0);
+        rf_gpio(0x4, 0);
+    }
+    rf_write_reg(0x36, 0x64D7);
+    rf_write_reg(0x51, 0x0000);
+    rf_write_reg(0x07, 0x0000);
+    rf_write_reg(0x08, 0x0000);
+    rf_write_reg(0x40, 0x34EA);
+    rf_write_reg(0x50, 0x3B20);
+    rf_write_reg(0x70, 0x8000u | (60u << 8));
+    rf_write_reg(0x30, 0xC3FA);
+    dtmf_idx = 0;
+    dtmf_phase = 0;
+    dtmf_sending = 1;
+}
+
+static void dtmf_tick(void)
+{
+    if (!dtmf_sending) {
+        return;
+    }
+    if (dtmf_idx >= dtmf_len) {
+        dtmf_sending = 0;
+        dtmf_len = 0;
+        rf_rx(vfo_hz);
+        draw_vfo_line();
+        uart_puts("dtmf done\r\n");
+        return;
+    }
+    uint16_t row, col;
+    if (!dtmf_pair(dtmf_buf[dtmf_idx], &row, &col)) {
+        dtmf_idx++;
+        dtmf_phase = 0;
+        return;
+    }
+    if (dtmf_phase < 10) {              /* 10 ticks ~= 100 ms of tone */
+        rf_write_reg_fast(0x71, dtmf_tone_word(dtmf_phase & 1 ? col : row));
+    } else if (dtmf_phase < 14) {       /* 4 ticks ~= 40 ms gap */
+        rf_write_reg(0x70, 0x0000);
+    } else {
+        dtmf_idx++;
+        dtmf_phase = 0;
+        rf_write_reg(0x70, 0x8000u | (60u << 8));
+        return;
+    }
+    dtmf_phase++;
 }
 
 static uint16_t rf_rssi(void)
@@ -1721,6 +2410,22 @@ static void rf_dump(void)
         uart_hex16(rf_read_reg(regs[i]));
         uart_puts("\r\n");
     }
+}
+
+/* Sweep every RF register; used to locate RSSI on variant chips (e.g.
+ * FD6818B returns 0 at 0x67 where FD6818 does). Reads are side-effect free. */
+static void rf_sweep(void)
+{
+    uart_puts("sweep begin\r\n");
+    for (uint16_t r = 0; r < 0x100; r++) {
+        uart_puts("g");
+        uart_hex((uint8_t)(r >> 4));
+        uart_hex((uint8_t)(r & 0xF));
+        uart_puts("=");
+        uart_hex16(rf_read_reg(r));
+        uart_puts("\r\n");
+    }
+    uart_puts("sweep end\r\n");
 }
 
 static void band_sweep(void)
@@ -1852,20 +2557,13 @@ static uint16_t adc_sample0(void)
 
 static uint8_t battery_percent(uint16_t raw)
 {
-    /* PA1 battery divider, calibrated for the 2S pack:
-     * 605 raw = 6.0 V empty, 845 raw = 8.4 V full. */
-    if (raw <= 605) {
-        return 0;
-    }
-    if (raw >= 845) {
-        return 100;
-    }
-    return (uint8_t)((raw - 605) * 100u / 240u);
+    return battery_pct_from_raw(raw);
 }
 
 static void battery_update(void)
 {
-    battery_raw = adc_read(1);
+    (void)adc_read(1);   /* discard: first read after a channel switch is stale */
+    battery_raw = battery_median3(adc_read(1), adc_read(1), adc_read(1));
     battery_pct = battery_percent(battery_raw);
 }
 
@@ -1942,6 +2640,12 @@ typedef struct {
     uint8_t step_index;
     uint8_t backlight_timeout_idx;
     uint8_t tnc_enabled;
+    int16_t trim_ppm;
+    uint8_t sk1_assign;
+    uint8_t beep_enabled;
+    uint8_t vox_enabled;
+    uint8_t rx_ext;
+    uint8_t fmtx_tones;
     uint32_t vfo_a_hz;
     uint32_t vfo_b_hz;
     uint32_t checksum;
@@ -1975,6 +2679,9 @@ static void settings_load(void)
     if (copy.vfo_active > 1 || copy.pa_level > 2 || copy.sq_level > 9 ||
         copy.ctcss_index > 50 || copy.step_index > 4 ||
         copy.backlight_timeout_idx > 3 || copy.tnc_enabled > 1 ||
+        copy.trim_ppm < TRIM_MIN_PPM || copy.trim_ppm > TRIM_MAX_PPM ||
+        copy.sk1_assign > 2 || copy.beep_enabled > 1 || copy.vox_enabled > 1 ||
+        copy.rx_ext > 1 || copy.fmtx_tones > 1 ||
         copy.vfo_a_hz < 100000000u || copy.vfo_a_hz > 999999000u ||
         copy.vfo_b_hz < 100000000u || copy.vfo_b_hz > 999999000u) {
         return;
@@ -1989,6 +2696,12 @@ static void settings_load(void)
     step_index = copy.step_index;
     backlight_timeout_idx = copy.backlight_timeout_idx;
     tnc_enabled = copy.tnc_enabled;
+    trim_ppm = copy.trim_ppm;
+    sk1_assign = copy.sk1_assign;
+    beep_enabled = copy.beep_enabled;
+    vox_enabled = copy.vox_enabled;
+    rx_ext = copy.rx_ext;
+    fmtx_tones = copy.fmtx_tones;
 }
 
 static void settings_mark_dirty(void)
@@ -2019,6 +2732,12 @@ static void settings_save(void)
     st.step_index = step_index;
     st.backlight_timeout_idx = backlight_timeout_idx;
     st.tnc_enabled = tnc_enabled;
+    st.trim_ppm = (int16_t)trim_ppm;
+    st.sk1_assign = sk1_assign;
+    st.beep_enabled = beep_enabled;
+    st.vox_enabled = vox_enabled;
+    st.rx_ext = rx_ext;
+    st.fmtx_tones = fmtx_tones;
     st.vfo_a_hz = vfo_a_hz;
     st.vfo_b_hz = vfo_b_hz;
     st.checksum = settings_checksum(&st);
@@ -2247,6 +2966,7 @@ void main(void)
         delay_ms(10);
         rf_id = rf_read_reg(0x00);
     }
+    rf_chip_id = rf_id;
     rf_init(rf_id);
     rf_rx(vfo_hz);
     delay_ms(30);
@@ -2268,7 +2988,7 @@ void main(void)
     uart_puts("RF id=0x");
     uart_hex16(rf_id);
     uart_puts("\r\n");
-    uart_puts("COMMAND UI; V00 mic; cmds: d/b/r/s/v/K/x\r\n");
+    uart_puts("COMMAND UI; V00 mic; cmds: d/g/b/r/s/v/K/x\r\n");
     print_vfo();
 
     __asm volatile("cpsie i" ::: "memory");
@@ -2286,6 +3006,8 @@ void main(void)
         } else if (uart_getc(&c)) {
             if (c == 'd') {
                 rf_dump();
+            } else if (c == 'g') {
+                rf_sweep();
             } else if (c == 'b') {
                 band_sweep();
             } else if (c == 'r') {
@@ -2318,10 +3040,65 @@ void main(void)
             }
         }
 
+        dtmf_tick();
         uint8_t key = scan_once();
         if (key != last_key) {
             last_key = key;
+            chanlist_repeat = 0;
             handle_key(key, ptt_stable);
+        } else if (chanlist_active && (key == 0x12 || key == 0x13) &&
+                   ++chanlist_repeat >= 4) {
+            chanlist_repeat = 0;   /* hold Up/Down: repeat every ~4 loops */
+            handle_key(key, ptt_stable);
+        }
+
+        if (scan_state.active && !ptt_stable && !menu_active) {
+            ScanAction a = scan_tick(&scan_state, rf_rssi(), squelch_threshold());
+            if (a == SCAN_TUNE) {
+                if (scan_next(&scan_state)) scan_tune_pos();
+                else scan_stop_ui();
+            } else if (a == SCAN_HOLD) {
+                squelch_update(rf_rssi());
+                if (scan_draw_held != 1) scan_tune_pos();
+            } else if (a == SCAN_STAY) {
+                GPIO_BRR(GPIOC) = (1u << 14);   /* settling: mute */
+            }
+        }
+
+        /* VOX: key TX from the PA0/AFOUT mic tap (bench: tap must carry
+         * mic audio in TX; default off). Hang 50 ticks (~500 ms). */
+        if (vox_enabled && !ptt_stable && !menu_active && !scan_state.active) {
+            uint16_t level = adc_sample0();
+            if (!vox_state.active && vox_should_key(&vox_state, level)) {
+                vox_state.active = true;
+                vox_state.hang_ticks = 50;
+                rf_tx(vfo_hz);
+                draw_tx_state(true);
+            } else if (vox_state.active) {
+                if (level >= VOX_OFF_LEVEL) {
+                    vox_state.hang_ticks = 50;
+                } else if (vox_state.hang_ticks) {
+                    vox_state.hang_ticks--;
+                } else if (vox_should_drop(&vox_state, level)) {
+                    vox_state.active = false;
+                    rf_rx(vfo_hz);
+                    draw_tx_state(false);
+                }
+            }
+        }
+
+        if (spec_active && !ptt_stable && !menu_active) {
+            spec_sweep();
+        }
+
+        if (dw_state.enabled && !ptt_stable && !menu_active && !scan_state.active && !chanlist_active && !spec_active) {
+            if (++dw_state.ticks >= DW_HOLD_TICKS) {
+                dw_state.ticks = 0;
+                vfo_active ^= 1u;
+                vfo_hz = vfo_active ? vfo_b_hz : vfo_a_hz;
+                rf_rx(vfo_hz);
+                draw_vfo_line_only();
+            }
         }
 
         uint8_t ptt = ((GPIO_IDR(GPIOA) & (1u << 10)) ? 0 : 1) |
@@ -2339,7 +3116,13 @@ void main(void)
                     menu_active = 0;
                     menu_screen = 0;
                     GPIO_BRR(GPIOC) = (1u << 14);   /* speaker amp off */
-                    rf_tx(vfo_hz);
+                    if (scan_state.active) {
+                        scan_stop_ui();             /* PTT: RX-only, stop scan */
+                    } else if (spec_active) {
+                        spec_close();               /* PTT: RX-only, restore */
+                    } else {
+                        rf_tx(vfo_hz);
+                    }
                     if (from_overlay) {
                         draw_command(true, rf_rssi());
                     } else {
@@ -2347,6 +3130,9 @@ void main(void)
                     }
                 } else {
                     rf_rx(vfo_hz);
+                    if (fmtx_tones && beep_enabled) {
+                        key_beep();                 /* roger beep on key-up */
+                    }
                     squelch_update(rf_rssi());
                     draw_tx_state(false);
                 }
@@ -2381,7 +3167,7 @@ void main(void)
         }
         delay_ms(10);
 
-        if (!ptt_stable && !menu_active && ++tick % 10 == 0) {
+        if (!ptt_stable && !menu_active && !chanlist_active && !spec_active && ++tick % 10 == 0) {
             uint16_t rssi = rf_rssi();
             squelch_update(rssi);
             if (tick % 50 == 0) {
@@ -2835,6 +3621,7 @@ void main_mic(void)
         delay_ms(10);
         id = rf_read_reg(0x00);
     }
+    rf_chip_id = id;
     rf_init(id);
     rf_rx(145100000u);
     GPIO_BSRR(GPIOC) = (1u << 14);     /* speaker amp on */

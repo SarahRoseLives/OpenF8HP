@@ -3,7 +3,7 @@ CFLAGS  ?= --target=thumbv7m-none-eabi -mcpu=cortex-m4 -mthumb \
            -mfloat-abi=soft -Os -ffreestanding -fno-builtin -nostdlib -fuse-ld=lld \
            -Wall -Wextra -Wno-unused-parameter
 LDFLAGS ?= -Wl,-T,linker.ld -Wl,--gc-sections -Wl,-Map=hello.map
-SIZE    ?= 36864
+SIZE    ?= 65536
 
 STUB_DIR = ../stub
 STUB_BIN = $(STUB_DIR)/stub.bin
